@@ -1,7 +1,8 @@
-"""The daily autopilot in full (docs/AUTOPILOT.md: API group L, edge cases AP-1 to AP-7).
+"""The daily autopilot in full (docs/AUTOPILOT.md: API group L, edge cases AP-1 to AP-12).
 
 `test_autopilot.py` holds the starter tests; this file covers every endpoint's rules, the topic
-suggestions, the daily start, each step of a run and its failures, and migration 0003.
+suggestions and the automatic refill, the daily times (slots), the sport mix, each step of a run
+and its failures, and migrations 0003 and 0004.
 
 Everything runs with the offline mocks. A run is driven the way the scheduler and the workers
 drive it: `tick` is one `autopilot.advance` round, `run_jobs` is the workers.
@@ -9,12 +10,19 @@ drive it: `tick` is one `autopilot.advance` round, `run_jobs` is the workers.
 
 from __future__ import annotations
 
+import importlib.util
+import itertools
+import re
+import threading
+import time
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from sqlalchemy.exc import IntegrityError
 
-from reelforge_api import autopilot, jobs
+from reelforge_api import autopilot, jobs, ratelimit
+from reelforge_api.errors import ApiError
 from reelforge_api.providers.base import ProviderError
 from reelforge_api.providers.llm import MockLLM
 from reelforge_api.providers.publish import MockYouTube
@@ -33,21 +41,38 @@ TOPIC = {"category": "football", "subject": "Pelé", "angle": "Three World Cups 
 SENNA = {"category": "f1", "subject": "Ayrton Senna", "angle": "The opening lap at Donington in 1993"}
 SACHIN = {"category": "cricket", "subject": "Sachin Tendulkar", "angle": "A hundred international hundreds"}
 SETTINGS_FIELDS = {
-    "enabled", "mode", "runHourUtc", "rotation", "tone", "targetSeconds", "visibility", "lastRunOn",
+    "enabled", "mode", "runHoursUtc", "mix", "autoRefill", "tone", "targetSeconds", "visibility",
+    "lastSlotAt",
 }  # fmt: skip
+SPORTS = ("football", "f1", "cricket")
 TOPIC_FIELDS = {
     "id", "category", "subject", "angle", "status", "projectId", "error", "runOn", "video", "url", "title",
 }  # fmt: skip
 STATUSES = ("queued", "running", "awaiting_approval", "publishing", "published", "skipped", "failed")
-# 2026-12-01 is a Tuesday: Formula 1 in the default rotation.
+# Two UTC days running, at half past the default daily time.
 TUESDAY = datetime(2026, 12, 1, 17, 30, tzinfo=UTC)
 WEDNESDAY = datetime(2026, 12, 2, 17, 30, tzinfo=UTC)
 
 
+# The schedule's clock (`autopilot.utc_now`) unless a test says otherwise: half past midnight on
+# the day before the days the tests use, when no daily time but 00:00 has passed.
+DAY_BEFORE = datetime(2026, 11, 30, 0, 30, tzinfo=UTC)
+_clock = {"now": DAY_BEFORE}
+
+
+def it_is(when: datetime) -> None:
+    """Sets the schedule's clock: the time at which the creator's next settings changes arrive
+    (L2 moves the last slot on to a newly chosen time that has already passed today) and the
+    day of a run started by hand. The daily start is given its time with `start_due(app, when)`."""
+    _clock["now"] = when
+
+
 @pytest.fixture(autouse=True)
-def fresh(database):
+def fresh(database, monkeypatch):
     """Every test starts with empty tables (a run left over by another test would be advanced
-    too) and with the mocks as new."""
+    too), with the mocks as new, and with the schedule's clock at `DAY_BEFORE`."""
+    it_is(DAY_BEFORE)
+    monkeypatch.setattr(autopilot, "utc_now", lambda: _clock["now"])
     MockYouTube.fail_with, MockYouTube.no_channel, MockYouTube.processing = None, False, "processed"
     MockYouTube.uploads.clear()
     reset_render_mock()
@@ -144,12 +169,107 @@ def start_due(app, when: datetime) -> int:
         return autopilot.start_due(when)
 
 
-def enabled_creator(app, hour: int = 17, **settings):
+def enabled_creator(app, hours=(17,), *, refill: bool = False, **settings):
+    """A creator with the autopilot on at these daily times. The automatic refill is off unless
+    the test is about it, so the queue holds only what the test puts there."""
     me = creator(app)
     connect(me.browser)
-    res = me.browser.patch("/autopilot", {"enabled": True, "runHourUtc": hour, **settings})
+    body = {"enabled": True, "runHoursUtc": list(hours), "autoRefill": refill, **settings}
+    res = me.browser.patch("/autopilot", body)
     assert res.status_code == 200, res.get_data(as_text=True)
     return me
+
+
+def at(hour: int, minute: int = 2, *, day: int = 1, second: int = 0) -> datetime:
+    """A moment in December 2026 (UTC); minute 2 is when the hourly task runs."""
+    return datetime(2026, 12, day, hour, minute, second, tzinfo=UTC)
+
+
+def slot(hour: int, *, day: int = 1) -> datetime:
+    return datetime(2026, 12, day, hour, tzinfo=UTC)
+
+
+def last_slot(browser: Browser) -> datetime | None:
+    """`lastSlotAt` as a moment in time, however its offset is written."""
+    value = state(browser)["settings"]["lastSlotAt"]
+    return None if value is None else datetime.fromisoformat(value).astimezone(UTC)
+
+
+def end_the_run(database) -> None:
+    """The Reel being made is finished and published (the steps in between have their own tests)."""
+    database.run("UPDATE autopilot_topics SET status = 'published' WHERE status = 'running'")
+
+
+def set_mix(browser: Browser, football: int, f1: int, cricket: int) -> None:
+    res = browser.patch("/autopilot", {"mix": {"football": football, "f1": f1, "cricket": cricket}})
+    assert res.status_code == 200, res.get_data(as_text=True)
+
+
+def subjects(topics: list[dict]) -> list[str]:
+    return [t["subject"] for t in topics]
+
+
+def suggestion_jobs(database, user_id: str) -> int:
+    return database.value(
+        "SELECT count(*) FROM jobs WHERE type = 'autopilot_topics' AND user_id = :u", u=user_id
+    )
+
+
+def projects_of(database, user_id: str) -> int:
+    return database.value("SELECT count(*) FROM projects WHERE user_id = :u", u=user_id)
+
+
+def wait_until(condition, what: str, seconds: float = 20) -> None:
+    """Waits for `condition` to become true (looking every few milliseconds), or fails."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, f"never happened: {what}"
+        time.sleep(0.02)
+
+
+def while_the_first_start_holds_the_lock(app, database, monkeypatch, second) -> dict:
+    """Arranges for `second` (another start for the same creator) to arrive in its own thread
+    while the first start holds the creator's settings row and has not chosen its topic yet, and
+    to be waiting for that row when the first goes on. `result_of` gives what it returned."""
+    real = autopilot.next_topic
+    box: dict = {}
+
+    def run_second():
+        try:
+            with app.app_context():
+                box["value"] = second()
+        except BaseException as e:  # noqa: BLE001 - raised again by result_of
+            box["error"] = e
+
+    def next_topic(user_id, **how):
+        if "thread" not in box:
+            box["thread"] = thread = threading.Thread(target=run_second)
+            thread.start()
+            wait_until(
+                lambda: (
+                    not thread.is_alive()
+                    or database.value(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                    )
+                    > 0
+                ),
+                "the second start reaching the locked settings row",
+            )
+            box["had_to_wait"] = thread.is_alive()
+        return real(user_id, **how)
+
+    monkeypatch.setattr(autopilot, "next_topic", next_topic)
+    return box
+
+
+def result_of(box: dict):
+    assert "thread" in box, "the second start was never made"
+    box["thread"].join(timeout=60)
+    assert not box["thread"].is_alive(), "the second start never finished"
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
 
 
 # ---------------------------------------------------------------- who may call what
@@ -237,10 +357,12 @@ def test_each_creator_sees_only_their_own_settings_queue_and_runs(app, database)
     me, other = creator(app), creator(app)
     add(me.browser)
     insert_topic(database, me.id, "failed", position=2, subject="Old run", error="Something")
-    me.browser.patch("/autopilot", {"runHourUtc": 6})
+    mine = {"runHoursUtc": [6], "mix": {"football": 0, "f1": 0, "cricket": 100}, "autoRefill": False}
+    assert me.browser.patch("/autopilot", mine).status_code == 200
     theirs = state(other.browser)
     assert theirs["queue"] == [] and theirs["runs"] == []
-    assert theirs["settings"]["runHourUtc"] == 17
+    assert theirs["settings"]["runHoursUtc"] == [17] and theirs["settings"]["autoRefill"] is True
+    assert theirs["settings"]["mix"] == autopilot.DEFAULT_MIX
 
 
 # ---------------------------------------------------------------- L1
@@ -253,17 +375,14 @@ def test_l1_the_defaults_and_the_shape(app):
     assert found["settings"] == {
         "enabled": False,
         "mode": "approve",
-        "runHourUtc": 17,
-        # Football Monday, Wednesday, Friday and Sunday; F1 Tuesday and Saturday; cricket Thursday.
-        "rotation": {
-            "0": "football", "1": "f1", "2": "football", "3": "cricket", "4": "football", "5": "f1",
-            "6": "football",
-        },
+        "runHoursUtc": [17],  # one Reel a day, at US midday and the European evening
+        "mix": {"football": 75, "f1": 10, "cricket": 15},  # the product owner's choice
+        "autoRefill": True,
         "tone": "storytelling",
         "targetSeconds": 30,
         "visibility": "public",
-        "lastRunOn": None,
-    }  # fmt: skip
+        "lastSlotAt": None,
+    }
     assert set(found["settings"]) == SETTINGS_FIELDS
     topic = add(me.browser)
     assert set(topic) == TOPIC_FIELDS
@@ -295,11 +414,51 @@ def test_l1_the_queue_is_in_the_order_added_and_runs_are_newest_first_at_most_30
 
 # ---------------------------------------------------------------- L2
 
+DEFAULT = {"football": 75, "f1": 10, "cricket": 15}
 BAD_SETTINGS = [
-    ({"runHourUtc": -1}, "runHourUtc"),
-    ({"runHourUtc": 24}, "runHourUtc"),
-    ({"runHourUtc": "9"}, "runHourUtc"),
-    ({"runHourUtc": 9.5}, "runHourUtc"),
+    # The daily times: one to four different whole hours, 0 to 23.
+    ({"runHoursUtc": 17}, "runHoursUtc"),
+    ({"runHoursUtc": "17"}, "runHoursUtc"),
+    ({"runHoursUtc": {"0": 17}}, "runHoursUtc"),
+    ({"runHoursUtc": []}, "runHoursUtc"),
+    ({"runHoursUtc": [-1]}, "runHoursUtc"),
+    ({"runHoursUtc": [24]}, "runHoursUtc"),
+    ({"runHoursUtc": [3, 24]}, "runHoursUtc"),
+    ({"runHoursUtc": ["9"]}, "runHoursUtc"),
+    ({"runHoursUtc": [9.5]}, "runHoursUtc"),
+    ({"runHoursUtc": [9.0]}, "runHoursUtc"),
+    ({"runHoursUtc": [True]}, "runHoursUtc"),
+    ({"runHoursUtc": [3, False]}, "runHoursUtc"),
+    ({"runHoursUtc": [None]}, "runHoursUtc"),
+    ({"runHoursUtc": [[3]]}, "runHoursUtc"),
+    ({"runHoursUtc": [9, 9]}, "runHoursUtc"),
+    ({"runHoursUtc": [3, 11, 17, 3]}, "runHoursUtc"),
+    ({"runHoursUtc": [1, 2, 3, 4, 5]}, "runHoursUtc"),
+    ({"runHoursUtc": [7, 7, 7, 7, 7]}, "runHoursUtc"),
+    # The mix: a whole share from 0 to 100 for each of the three sports, adding up to 100.
+    ({"mix": {}}, "mix"),
+    ({"mix": {"football": 100}}, "mix"),
+    ({"mix": {"football": 85, "cricket": 15}}, "mix"),
+    ({"mix": {**DEFAULT, "tennis": 0}}, "mix"),
+    ({"mix": {"football": 75, "cricket": 15, "tennis": 10}}, "mix"),
+    ({"mix": {"Football": 75, "f1": 10, "cricket": 15}}, "mix"),
+    ({"mix": {**DEFAULT, "football": 74}}, "mix"),  # 99
+    ({"mix": {**DEFAULT, "football": 76}}, "mix"),  # 101
+    ({"mix": {"football": 0, "f1": 0, "cricket": 0}}, "mix"),
+    ({"mix": {"football": 100, "f1": 100, "cricket": 100}}, "mix"),
+    ({"mix": {**DEFAULT, "football": 75.0}}, "mix"),
+    ({"mix": {"football": 33.3, "f1": 33.3, "cricket": 33.4}}, "mix"),
+    ({"mix": {**DEFAULT, "football": "75"}}, "mix"),
+    ({"mix": {"football": True, "f1": 99, "cricket": 0}}, "mix"),  # true is not a share of 1
+    ({"mix": {"football": 100, "f1": False, "cricket": 0}}, "mix"),
+    ({"mix": {**DEFAULT, "football": None}}, "mix"),
+    ({"mix": {"football": 110, "f1": -10, "cricket": 0}}, "mix"),
+    ({"mix": {"football": 101, "f1": 0, "cricket": -1}}, "mix"),
+    ({"mix": [75, 10, 15]}, "mix"),
+    ({"mix": "football"}, "mix"),
+    ({"autoRefill": "yes"}, "autoRefill"),
+    ({"autoRefill": 1}, "autoRefill"),
+    ({"autoRefill": 0}, "autoRefill"),
     ({"mode": "manual"}, "mode"),
     ({"mode": True}, "mode"),
     ({"enabled": "yes"}, "enabled"),
@@ -308,15 +467,12 @@ BAD_SETTINGS = [
     ({"targetSeconds": 45}, "targetSeconds"),
     ({"targetSeconds": "30"}, "targetSeconds"),
     ({"visibility": "friends"}, "visibility"),
-    ({"rotation": {"7": "football"}}, "rotation"),
-    ({"rotation": {"-1": "football"}}, "rotation"),
-    ({"rotation": {"monday": "football"}}, "rotation"),
-    ({"rotation": {"0": "tennis"}}, "rotation"),
-    ({"rotation": {"0": "Football"}}, "rotation"),
-    ({"rotation": {"0": None}}, "rotation"),
-    ({"rotation": ["football"]}, "rotation"),
-    ({"rotation": "football"}, "rotation"),
+    # The names of the one-Reel-a-day design are gone, and the last slot is the autopilot's to set.
+    ({"runHourUtc": 9}, "runHourUtc"),
+    ({"rotation": {"0": "football"}}, "rotation"),
     ({"lastRunOn": "2026-01-01"}, "lastRunOn"),
+    ({"lastSlotAt": "2026-01-01T03:00:00Z"}, "lastSlotAt"),
+    ({"lastSlotAt": None}, "lastSlotAt"),
     ({"somethingElse": 1}, "somethingElse"),
 ]
 
@@ -325,10 +481,10 @@ BAD_SETTINGS = [
 def test_l2_refuses_bad_settings_and_saves_nothing(app, body, field):
     me = creator(app)
     before = state(me.browser)["settings"]
-    named = assert_invalid(
-        me.browser.patch("/autopilot", {"mode": "auto", **body} if "mode" not in body else body)
-    )
-    assert any(name == field or name.startswith(field) for name in named), named
+    # Sent with good values for the other settings: nothing of a refused request is saved.
+    good = {"mode": "auto", "runHoursUtc": [3, 11], "mix": {"football": 50, "f1": 25, "cricket": 25}}
+    named = assert_invalid(me.browser.patch("/autopilot", {**good, **body}))
+    assert any(name == field or name.startswith(f"{field}.") for name in named), named
     assert state(me.browser)["settings"] == before
 
 
@@ -340,58 +496,81 @@ def test_l2_refuses_a_body_that_is_not_an_object(app):
 
 def test_l2_saves_each_setting_and_leaves_the_others(app):
     me = creator(app)
-    for hour in (0, 23):
-        assert (
-            me.browser.patch("/autopilot", {"runHourUtc": hour}).get_json()["settings"]["runHourUtc"] == hour
-        )
+
+    def saved(**change) -> dict:
+        res = me.browser.patch("/autopilot", change)
+        assert res.status_code == 200, res.get_data(as_text=True)
+        return res.get_json()["settings"]
+
+    # One to four times, at either end of the day, always given back in order.
+    for sent, kept in (
+        ([0], [0]),
+        ([23], [23]),
+        ([23, 0], [0, 23]),
+        ([17, 3, 11], [3, 11, 17]),
+        ([23, 12, 0, 6], [0, 6, 12, 23]),
+    ):
+        assert saved(runHoursUtc=sent)["runHoursUtc"] == kept
+    # A sport may have everything or nothing.
+    for football, f1, cricket in ((100, 0, 0), (0, 100, 0), (0, 0, 100), (34, 33, 33), (1, 0, 99)):
+        mix = {"football": football, "f1": f1, "cricket": cricket}
+        assert saved(mix=mix)["mix"] == mix
+    for refill in (False, True, False):
+        assert saved(autoRefill=refill)["autoRefill"] is refill
     for mode in ("auto", "approve"):
-        assert me.browser.patch("/autopilot", {"mode": mode}).get_json()["settings"]["mode"] == mode
+        assert saved(mode=mode)["mode"] == mode
     for tone in TONES:
-        assert me.browser.patch("/autopilot", {"tone": tone}).get_json()["settings"]["tone"] == tone
+        assert saved(tone=tone)["tone"] == tone
     for seconds in (15, 30, 60, 90):
-        got = me.browser.patch("/autopilot", {"targetSeconds": seconds}).get_json()["settings"]
-        assert got["targetSeconds"] == seconds
+        assert saved(targetSeconds=seconds)["targetSeconds"] == seconds
     for visibility in ("private", "unlisted", "public"):
-        got = me.browser.patch("/autopilot", {"visibility": visibility}).get_json()["settings"]
-        assert got["visibility"] == visibility
-    assert state(me.browser)["settings"] == {
-        **state(me.browser)["settings"],
-        "enabled": False, "mode": "approve", "runHourUtc": 23, "tone": TONES[-1], "targetSeconds": 90,
-        "visibility": "public",
+        assert saved(visibility=visibility)["visibility"] == visibility
+    found = state(me.browser)["settings"]
+    assert found == {
+        "enabled": False, "mode": "approve", "runHoursUtc": [0, 6, 12, 23],
+        "mix": {"football": 1, "f1": 0, "cricket": 99}, "autoRefill": False, "tone": TONES[-1],
+        "targetSeconds": 90, "visibility": "public", "lastSlotAt": found["lastSlotAt"],
     }  # fmt: skip
+    # Of the times chosen last, 00:00 had already passed that day: it is left for the next day.
+    assert last_slot(me.browser) == DAY_BEFORE.replace(minute=0)
     # The answer is the whole state, as L1 gives it.
     res = me.browser.patch("/autopilot", {})
     assert res.status_code == 200 and res.get_json() == state(me.browser)
 
 
-def test_l2_a_rotation_change_keeps_the_other_days(app):
+def test_l2_the_mix_and_the_times_are_replaced_whole(app):
+    """Unlike the weekday rotation they replace, neither is merged with what was saved."""
     me = creator(app)
-    got = me.browser.patch("/autopilot", {"rotation": {"0": "cricket"}}).get_json()["settings"]["rotation"]
-    assert got == {
-        "0": "cricket", "1": "f1", "2": "football", "3": "cricket", "4": "football", "5": "f1",
-        "6": "football",
-    }  # fmt: skip
-    got = me.browser.patch("/autopilot", {"rotation": {"6": "f1", "1": "football"}}).get_json()
-    assert got["settings"]["rotation"] == {
-        "0": "cricket", "1": "football", "2": "football", "3": "cricket", "4": "football", "5": "f1",
-        "6": "f1",
-    }  # fmt: skip
-    assert (
-        me.browser.patch("/autopilot", {"rotation": {}}).get_json()["settings"]["rotation"]["0"] == "cricket"
-    )
+    set_mix(me.browser, football=20, f1=30, cricket=50)
+    assert me.browser.patch("/autopilot", {"runHoursUtc": [3, 11, 17]}).status_code == 200
+    # A part of a mix is refused, even one that would add up with the shares already saved.
+    assert_invalid(me.browser.patch("/autopilot", {"mix": {"football": 20}}), "mix")
+    assert_invalid(me.browser.patch("/autopilot", {"mix": {"f1": 30, "cricket": 50}}), "mix")
+    found = me.browser.patch("/autopilot", {"runHoursUtc": [5]}).get_json()["settings"]
+    assert found["runHoursUtc"] == [5]
+    assert found["mix"] == {"football": 20, "f1": 30, "cricket": 50}
+
+
+def test_l2_says_what_is_wrong_with_the_times_and_the_mix(app):
+    me = creator(app)
+    named = assert_invalid(me.browser.patch("/autopilot", {"runHoursUtc": [9, 9]}), "runHoursUtc")
+    assert "different" in named["runHoursUtc"]
+    named = assert_invalid(me.browser.patch("/autopilot", {"mix": {**DEFAULT, "football": 74}}), "mix")
+    assert "100" in named["mix"]
 
 
 def test_l2_turning_it_on_needs_a_connected_channel(app, database):
     me = creator(app)
     # Not connected: refused, and nothing else in the request is saved.
     error = assert_error(
-        me.browser.patch("/autopilot", {"enabled": True, "runHourUtc": 3}), 409, "not_connected"
+        me.browser.patch("/autopilot", {"enabled": True, "runHoursUtc": [3]}), 409, "not_connected"
     )
     assert "YouTube" in error["message"]
     assert state(me.browser)["settings"]["enabled"] is False
-    assert state(me.browser)["settings"]["runHourUtc"] == 17
+    assert state(me.browser)["settings"]["runHoursUtc"] == [17]
     # Everything else can be set up before connecting, and "off" is always allowed.
-    assert me.browser.patch("/autopilot", {"enabled": False, "runHourUtc": 3}).status_code == 200
+    assert me.browser.patch("/autopilot", {"enabled": False, "runHoursUtc": [3]}).status_code == 200
+    assert state(me.browser)["settings"]["runHoursUtc"] == [3]
 
     connect(me.browser)
     database.run("UPDATE youtube_accounts SET status = 'reconnect_required' WHERE user_id = :u", u=me.id)
@@ -540,34 +719,49 @@ def job_input(database, job_id: str) -> dict:
     return database.value("SELECT input FROM jobs WHERE id = :j", j=job_id)
 
 
-def test_l3_suggests_two_weeks_in_the_default_rotation_for_free(app, database):
+def test_l3_suggests_two_weeks_in_the_default_mix_for_free(app, database):
     me = creator(app)
     before = balance(me.browser)
     done = suggest(app, me.browser)
     assert done["state"] == "succeeded" and done["output"] == {"added": 14}
-    # Two weeks of the default week: 4 football, 2 F1 and 1 cricket days, twice.
-    assert job_input(database, done["id"])["mix"] == {"football": 8, "f1": 4, "cricket": 2}
+    # One Reel a day: 14 topics, 75% football, 15% cricket and 10% Formula 1 in whole topics.
+    assert job_input(database, done["id"])["mix"] == {"football": 11, "cricket": 2, "f1": 1}
     queue = state(me.browser)["queue"]
-    counts = {c: sum(t["category"] == c for t in queue) for c in ("football", "f1", "cricket")}
-    assert counts == {"football": 8, "f1": 4, "cricket": 2}
+    counts = {c: sum(t["category"] == c for t in queue) for c in SPORTS}
+    assert counts == {"football": 11, "cricket": 2, "f1": 1}
     assert all(t["status"] == "queued" and t["subject"] and t["angle"] for t in queue)
     assert balance(me.browser) == before
     assert database.value("SELECT count(*) FROM credit_ledger WHERE job_id = :j", j=done["id"]) == 0
 
 
-def test_l3_the_mix_follows_the_creators_rotation(app, database):
+@pytest.mark.parametrize(
+    ("hours", "wanted"),
+    [([17], 14), ([3, 17], 14), ([3, 11, 17], 21), ([0, 6, 12, 18], 28)],
+    ids=["one a day", "two a day", "three a day", "four a day"],
+)
+def test_l3_suggests_a_week_for_each_daily_time_at_least_14_and_at_most_28(app, database, hours, wanted):
     me = creator(app)
-    me.browser.patch("/autopilot", {"rotation": {str(day): "cricket" for day in range(7)}})
+    assert me.browser.patch("/autopilot", {"runHoursUtc": hours}).status_code == 200
     done = suggest(app, me.browser)
-    assert job_input(database, done["id"])["mix"] == {"cricket": 14}
+    mix = job_input(database, done["id"])["mix"]
+    assert sum(mix.values()) == wanted, mix
+    assert mix["football"] > mix["cricket"] >= mix["f1"] >= 1
+    assert done["output"] == {"added": wanted} and len(state(me.browser)["queue"]) == wanted
+
+
+def test_l3_the_topics_follow_the_creators_mix(app, database):
+    me = creator(app)
+    set_mix(me.browser, football=0, f1=0, cricket=100)
+    done = suggest(app, me.browser)
+    assert job_input(database, done["id"])["mix"] == {"cricket": 14}  # a sport with no share is left out
     assert {t["category"] for t in state(me.browser)["queue"]} == {"cricket"}
 
     other = creator(app)
-    other.browser.patch(
-        "/autopilot", {"rotation": {"0": "f1", "2": "f1", "3": "f1"}}
-    )  # 1 football day less...
-    done = suggest(app, other.browser)
-    assert job_input(database, done["id"])["mix"] == {"f1": 10, "football": 4}
+    set_mix(other.browser, football=50, f1=50, cricket=0)
+    assert other.browser.patch("/autopilot", {"runHoursUtc": [3, 11, 17]}).status_code == 200
+    mix = job_input(database, suggest(app, other.browser)["id"])["mix"]
+    # 21 topics in two equal shares: one sport gets the odd one.
+    assert sorted(mix.values()) == [10, 11] and set(mix) == {"football", "f1"}
 
 
 def test_l3_tells_the_model_what_is_already_planned_or_made(app, database):
@@ -610,6 +804,35 @@ def test_l3_never_fills_the_queue_past_60(app, database):
     # The new ones go to the end.
     assert [t["subject"] for t in queue[:55]] == [f"Legend {n}" for n in range(55)]
     assert suggest(app, me.browser)["output"] == {"added": 0}
+
+
+def test_l3_a_suggested_story_that_has_already_run_is_not_queued_again(app, database):
+    """Whatever became of it: a refill must never publish the same story twice."""
+    me, other = creator(app), creator(app)
+    # The offline model always suggests the same stories; these four have run before.
+    for n, status in enumerate(("published", "skipped", "failed", "awaiting_approval"), start=1):
+        subject, angle = f"Football Legend {n}", f"The day story {n} happened"
+        if n == 1:
+            subject, angle = subject.upper(), angle.lower()  # however it was written
+        insert_topic(database, me.id, status, subject=subject, angle=angle, run_on="2026-11-30")
+    insert_topic(
+        database, other.id, "published", subject="Football Legend 5", angle="The day story 5 happened"
+    )
+    assert suggest(app, me.browser)["output"] == {"added": 10}
+    queued = subjects(state(me.browser)["queue"])
+    assert not {f"Football Legend {n}" for n in range(1, 5)} & set(queued)
+    assert "Football Legend 5" in queued  # another creator's Reel is no reason
+    # By hand the creator may tell a story again.
+    again = add(me.browser, subject="Football Legend 2", angle="The day story 2 happened")
+    assert again["status"] == "queued"
+
+
+def test_l3_tells_the_model_the_last_200_stories(app, database):
+    me = creator(app)
+    for n in range(205):
+        insert_topic(database, me.id, "published", subject=f"Legend {n}", position=n)
+    done = suggest(app, me.browser)
+    assert len(job_input(database, done["id"])["avoid"]) == 200
 
 
 def answer_with(monkeypatch, answer) -> None:
@@ -684,9 +907,9 @@ def test_l3_keeps_the_usable_topics_of_a_mixed_answer(app, monkeypatch):
     assert done["output"] == {"added": 3}
 
 
-def test_l3_a_sport_outside_the_creators_rotation_is_left_out(app, monkeypatch):
+def test_l3_a_topic_in_a_sport_with_no_share_of_the_mix_is_left_out(app, monkeypatch):
     me = creator(app)
-    me.browser.patch("/autopilot", {"rotation": {str(day): "f1" for day in range(7)}})
+    set_mix(me.browser, football=0, f1=100, cricket=0)
     answer_with(monkeypatch, {"topics": [SENNA, TOPIC, SACHIN]})
     assert suggest(app, me.browser)["output"] == {"added": 1}
     assert [t["subject"] for t in state(me.browser)["queue"]] == ["Ayrton Senna"]
@@ -940,97 +1163,533 @@ def test_one_run_at_a_time_for_each_creator(app, database):
     assert len(waiting) == 2
 
 
-def test_the_queue_is_taken_in_order_when_no_topic_fits_the_day(app):
+# ---------------------------------------------------------------- which topic is next (the mix)
+
+
+def run_order(browser: Browser, database, count: int) -> list[dict]:
+    """Starts `count` Reels by hand, one after the other, and returns them in the order taken."""
+    order = []
+    for _ in range(count):
+        order.append(run_now(browser))
+        end_the_run(database)
+    return order
+
+
+def test_the_queue_is_taken_in_order_when_no_sport_of_the_mix_is_queued(app, database):
     me = creator(app)
-    me.browser.patch("/autopilot", {"rotation": {str(day): "cricket" for day in range(7)}})
+    set_mix(me.browser, football=0, f1=0, cricket=100)
     add(me.browser)
     add(me.browser, SENNA)
-    assert run_now(me.browser)["subject"] == "Pelé"
+    assert subjects(run_order(me.browser, database, 2)) == ["Pelé", "Ayrton Senna"]
 
 
-def test_run_now_takes_the_days_sport_first(app):
+def test_a_sport_with_the_whole_mix_goes_first_then_the_rest_in_queue_order(app, database):
     me = creator(app)
-    me.browser.patch("/autopilot", {"rotation": {str(day): "cricket" for day in range(7)}})
+    set_mix(me.browser, football=0, f1=0, cricket=100)
     add(me.browser)
     add(me.browser, SENNA)
     add(me.browser, SACHIN)
     add(me.browser, SACHIN, subject="Shane Warne")
     assert run_now(me.browser)["subject"] == "Sachin Tendulkar"
-    assert [t["subject"] for t in state(me.browser)["queue"]] == ["Pelé", "Ayrton Senna", "Shane Warne"]
+    assert subjects(state(me.browser)["queue"]) == ["Pelé", "Ayrton Senna", "Shane Warne"]
+    end_the_run(database)
+    assert subjects(run_order(me.browser, database, 3)) == ["Shane Warne", "Pelé", "Ayrton Senna"]
 
 
-# ---------------------------------------------------------------- the daily start
+def test_a_sport_with_no_share_waits_until_nothing_else_is_queued(app, database):
+    me = creator(app)
+    set_mix(me.browser, football=60, f1=0, cricket=40)
+    add(me.browser, SENNA)  # first in the queue, and not in the mix
+    for name in ("Pelé", "Garrincha", "Zico"):
+        add(me.browser, subject=name)
+    add(me.browser, SACHIN)
+    add(me.browser, SACHIN, subject="Shane Warne")
+    order = run_order(me.browser, database, 6)
+    # Three in five and two in five, each time the sport that is furthest behind.
+    assert [r["category"] for r in order[:5]] == ["football", "cricket", "football", "cricket", "football"]
+    assert order[5]["subject"] == "Ayrton Senna"
 
 
-def test_start_due_waits_for_the_hour_then_runs_once_a_day(app):
-    me = enabled_creator(app, hour=17)
-    for topic in (TOPIC, SENNA, SACHIN):
-        add(me.browser, topic)
-    assert start_due(app, TUESDAY.replace(hour=0, minute=2)) == 0
-    assert start_due(app, TUESDAY.replace(hour=16, minute=59)) == 0
-    assert state(me.browser)["runs"] == [] and state(me.browser)["settings"]["lastRunOn"] is None
-    assert start_due(app, TUESDAY.replace(hour=17, minute=2)) == 1  # the hour itself
+def test_a_sport_of_the_mix_with_nothing_queued_is_passed_over_until_it_has_a_topic(app, database):
+    me = creator(app)  # the default mix: football 75, cricket 15, Formula 1 10
+    add(me.browser, SACHIN)
+    add(me.browser, SENNA)
+    add(me.browser, SACHIN, subject="Shane Warne")
+    # No football is queued: cricket's share is the larger, then Formula 1 is the one behind.
+    assert subjects(run_order(me.browser, database, 2)) == ["Sachin Tendulkar", "Ayrton Senna"]
+    # A football topic arrives, last in the queue: football is by far the furthest behind.
+    add(me.browser)
+    assert run_now(me.browser)["subject"] == "Pelé"
+
+
+def test_the_mix_holds_over_twenty_runs_whatever_the_order_of_the_queue(app, database):
+    me = creator(app)
+    set_mix(me.browser, football=50, f1=30, cricket=20)
+    for sport, count in (("cricket", 6), ("f1", 8), ("football", 12)):  # more than enough of each
+        for n in range(count):
+            add(me.browser, category=sport, subject=f"{sport} {n}")
+    order = [r["category"] for r in run_order(me.browser, database, 20)]
+    assert {c: order[:10].count(c) for c in SPORTS} == {"football": 5, "f1": 3, "cricket": 2}
+    assert {c: order.count(c) for c in SPORTS} == {"football": 10, "f1": 6, "cricket": 4}
+
+
+def test_the_mix_is_kept_over_the_last_20_runs_only(app, database):
+    me = creator(app)
+    set_mix(me.browser, football=50, f1=0, cricket=50)
+    # Thirty cricket Reels one October, then twenty football ones that November: published,
+    # skipped or still waiting, they are all Reels the autopilot made.
+    for day in range(1, 31):
+        insert_topic(
+            database,
+            me.id,
+            "published",
+            category="cricket",
+            subject=f"Oct {day}",
+            run_on=f"2025-10-{day:02d}",
+        )
+    for day in range(1, 21):
+        status = ("published", "skipped", "awaiting_approval")[day % 3]
+        insert_topic(database, me.id, status, subject=f"Nov {day}", run_on=f"2025-11-{day:02d}")
+    add(me.browser)
+    add(me.browser, SACHIN)
+    # Over all fifty, cricket is ahead of its half; over the last twenty it has had nothing.
+    assert run_now(me.browser)["subject"] == "Sachin Tendulkar"
+
+
+def test_another_creators_runs_do_not_count_towards_the_mix(app, database):
+    me, other = creator(app), creator(app)
+    for n in range(20):
+        insert_topic(database, other.id, "published", subject=f"Theirs {n}", run_on="2026-11-30")
+    add(me.browser, SACHIN)
+    add(me.browser)
+    assert run_now(me.browser)["subject"] == "Pelé"
+
+
+def test_a_changed_mix_applies_from_the_next_run(app, database):
+    """AP-12."""
+    me = creator(app)
+    set_mix(me.browser, football=100, f1=0, cricket=0)
+    for name in ("Pelé", "Garrincha", "Zico"):
+        add(me.browser, subject=name)
+    add(me.browser, SACHIN)
+    assert subjects(run_order(me.browser, database, 2)) == ["Pelé", "Garrincha"]
+    set_mix(me.browser, football=0, f1=0, cricket=100)
+    assert run_now(me.browser)["subject"] == "Sachin Tendulkar"
+
+
+def test_a_scheduled_slot_never_makes_a_reel_in_a_sport_with_no_share(app, database):
+    """By hand the queue is taken in order when nothing of the mix is queued (above); the
+    autopilot by itself skips the slot instead."""
+    me = enabled_creator(app, hours=[9, 20], mix={"football": 0, "f1": 0, "cricket": 100})
+    add(me.browser)
+    add(me.browser, SENNA)
+    assert start_due(app, at(9)) == 0
     found = state(me.browser)
-    [run] = found["runs"]
-    assert (run["subject"], run["status"], run["runOn"]) == ("Ayrton Senna", "running", "2026-12-01")
-    assert found["settings"]["lastRunOn"] == "2026-12-01"
-    assert get_project(me.browser, run["projectId"])["status"] == "scripting"
-    for hour in (17, 18, 23):
-        assert start_due(app, TUESDAY.replace(hour=hour, minute=32)) == 0
-    finish(app)
-    # The next day, before the hour and then at it.
-    assert start_due(app, WEDNESDAY.replace(hour=9)) == 0
-    assert start_due(app, WEDNESDAY) == 1
-    runs = state(me.browser)["runs"]
-    assert [(r["subject"], r["runOn"]) for r in runs] == [
-        ("Pelé", "2026-12-02"),
-        ("Ayrton Senna", "2026-12-01"),
-    ]
+    assert found["runs"] == [] and subjects(found["queue"]) == ["Pelé", "Ayrton Senna"]
+    assert last_slot(me.browser) == slot(9) and projects_of(database, me.id) == 0  # skipped, as AP-1
+    assert start_due(app, at(10)) == 0
+    # A cricket topic arrives: the next daily time takes it, although it is last in the queue.
+    add(me.browser, SACHIN)
+    assert start_due(app, at(20)) == 1
+    assert subjects(state(me.browser)["runs"]) == ["Sachin Tendulkar"]
+    end_the_run(database)
+    # And by hand the creator can still have the others made.
+    assert run_now(me.browser)["subject"] == "Pelé"
 
 
-def test_start_due_starts_later_the_same_day_if_the_hour_was_missed(app):
-    """AP-6."""
-    me = enabled_creator(app, hour=5)
-    add(me.browser)
-    assert start_due(app, TUESDAY.replace(hour=23, minute=2)) == 1
-    assert state(me.browser)["runs"][0]["runOn"] == "2026-12-01"
+# ---------------------------------------------------------------- split_by_mix (L3 and the refill)
+
+MIXES = [
+    (75, 10, 15), (100, 0, 0), (0, 100, 0), (0, 0, 100), (50, 50, 0), (50, 0, 50), (34, 33, 33),
+    (33, 33, 34), (98, 1, 1), (1, 1, 98), (60, 39, 1), (45, 45, 10), (20, 30, 50),
+]  # fmt: skip
 
 
-@pytest.mark.parametrize("hour", [0, 23])
-def test_start_due_at_the_ends_of_the_day(app, hour):
-    me = enabled_creator(app, hour=hour)
-    add(me.browser)
-    if hour:
-        assert start_due(app, TUESDAY.replace(hour=hour - 1, minute=59)) == 0
-    assert start_due(app, TUESDAY.replace(hour=hour, minute=2)) == 1
-    assert state(me.browser)["runs"][0]["status"] == "running"
+def test_split_by_mix_shares_out_every_topic_in_whole_numbers():
+    for shares, count in itertools.product(MIXES, (1, 7, 14, 20, 21, 28)):
+        mix = dict(zip(SPORTS, shares, strict=True))
+        split = autopilot.split_by_mix(mix, count)
+        case = (mix, count, split)
+        assert sum(split.values()) == count, case
+        assert set(split) <= set(SPORTS) and all(type(n) is int and n > 0 for n in split.values()), case
+        for sport in SPORTS:
+            # Never a whole topic away from the exact share, and nothing for a sport with no share.
+            assert abs(split.get(sport, 0) - count * mix[sport] / 100) < 1, case
+            assert mix[sport] > 0 or sport not in split, case
+        for one, other in itertools.permutations(SPORTS, 2):
+            assert mix[one] <= mix[other] or split.get(one, 0) >= split.get(other, 0), case
 
 
-def test_start_due_follows_the_rotation_then_the_queue_order(app):
-    me = enabled_creator(app, hour=0)
-    for topic in (TOPIC, SACHIN, SENNA):
-        add(me.browser, topic)
-    add(me.browser, SENNA, subject="Niki Lauda", angle="Back in the car six weeks after the Nürburgring")
-    # Tuesday is F1: the first F1 topic, not the first topic.
-    assert start_due(app, TUESDAY) == 1
-    assert state(me.browser)["runs"][0]["subject"] == "Ayrton Senna"
-    finish(app)
-    # Wednesday is football.
-    assert start_due(app, WEDNESDAY) == 1
-    assert state(me.browser)["runs"][0]["subject"] == "Pelé"
-    finish(app)
-    # Friday is football and none is left: the first in the queue.
-    assert start_due(app, datetime(2026, 12, 4, 12, tzinfo=UTC)) == 1
-    assert state(me.browser)["runs"][0]["subject"] == "Sachin Tendulkar"
-    assert [t["subject"] for t in state(me.browser)["queue"]] == ["Niki Lauda"]
+def test_split_by_mix_for_the_default_mix():
+    mix = dict(autopilot.DEFAULT_MIX)
+    assert autopilot.split_by_mix(mix, 14) == {"football": 11, "cricket": 2, "f1": 1}
+    assert autopilot.split_by_mix(mix, 20) == {"football": 15, "cricket": 3, "f1": 2}
+    assert autopilot.split_by_mix(mix, 21) == {"football": 16, "cricket": 3, "f1": 2}
+    assert autopilot.split_by_mix(mix, 28) == {"football": 21, "cricket": 4, "f1": 3}
+    assert mix == autopilot.DEFAULT_MIX  # the creator's mix is not changed by sharing it out
 
 
-def test_start_due_uses_the_creators_own_rotation(app):
-    me = enabled_creator(app, hour=0, rotation={"1": "cricket"})
+# ---------------------------------------------------------------- the daily times (slots)
+
+
+def three_topics(browser: Browser) -> None:
+    for name in ("Pelé", "Garrincha", "Zico"):
+        add(browser, subject=name)
+
+
+def test_start_due_waits_for_the_daily_time_then_runs_once_a_day(app):
+    me = enabled_creator(app, hours=[17])
     for topic in (TOPIC, SENNA, SACHIN):
         add(me.browser, topic)
-    assert start_due(app, TUESDAY) == 1
-    assert state(me.browser)["runs"][0]["subject"] == "Sachin Tendulkar"
+    assert start_due(app, at(0)) == 0
+    assert start_due(app, at(16, 59, second=59)) == 0
+    assert state(me.browser)["runs"] == [] and last_slot(me.browser) is None
+    assert start_due(app, at(17, 0)) == 1  # on the hour
+    [run] = state(me.browser)["runs"]
+    assert (run["subject"], run["status"], run["runOn"]) == ("Pelé", "running", "2026-12-01")
+    assert last_slot(me.browser) == slot(17)
+    assert get_project(me.browser, run["projectId"])["status"] == "scripting"
+    for later in (at(17, 0, second=1), at(17, 59, second=59), at(18), at(23, 59)):
+        assert start_due(app, later) == 0
+    finish(app)
+    # The next day, before the time and then at it.
+    assert start_due(app, at(0, day=2)) == 0
+    assert start_due(app, at(16, 59, day=2)) == 0
+    assert start_due(app, at(17, day=2)) == 1
+    runs = state(me.browser)["runs"]
+    # Football has had its Reel and has no topic left: cricket's share is the larger of the rest.
+    assert [(r["subject"], r["runOn"]) for r in runs] == [
+        ("Sachin Tendulkar", "2026-12-02"),
+        ("Pelé", "2026-12-01"),
+    ]
+    assert last_slot(me.browser) == slot(17, day=2)
+
+
+def test_l1_the_last_slot_is_written_as_the_apis_other_times_are(app):
+    """API design, conventions: times are ISO 8601 UTC, for example 2026-11-11T09:30:00Z."""
+    me = enabled_creator(app, hours=[17])
+    assert start_due(app, at(17, 30)) == 0  # an empty queue: the slot is handled all the same
+    written = state(me.browser)["settings"]["lastSlotAt"]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", written), written
+    assert written == "2026-12-01T17:00:00Z"
+
+
+SLOT_TIMES = [
+    (at(0, 0), None),
+    (at(2, 59, second=59), None),
+    (at(3, 0), 3),
+    (at(3, 59, second=59).replace(microsecond=999999), 3),
+    (at(10, 59, second=59), 3),
+    (at(11, 0), 11),
+    (at(16, 59, second=59), 11),
+    (at(17, 0), 17),
+    (at(23, 59, second=59), 17),
+]
+
+
+@pytest.mark.parametrize(("when", "hour"), SLOT_TIMES, ids=[w.strftime("%H:%M:%S") for w, _ in SLOT_TIMES])
+def test_the_slot_is_the_latest_of_the_daily_times_that_has_come(app, when, hour):
+    me = enabled_creator(app, hours=[3, 11, 17])
+    add(me.browser)
+    assert start_due(app, when) == (0 if hour is None else 1)
+    assert last_slot(me.browser) == (None if hour is None else slot(hour))
+    assert len(state(me.browser)["runs"]) == (0 if hour is None else 1)
+
+
+def test_daily_times_at_both_ends_of_the_day(app, database):
+    me = enabled_creator(app, hours=[0, 23])
+    three_topics(me.browser)
+    assert start_due(app, at(0, 0)) == 1  # midnight itself
+    end_the_run(database)
+    assert start_due(app, at(22, 59, second=59)) == 0
+    assert start_due(app, at(23, 0)) == 1
+    end_the_run(database)
+    assert start_due(app, at(23, 59, second=59)) == 0
+    # One second later it is the next day's first time.
+    assert start_due(app, at(0, 0, day=2)) == 1
+    assert last_slot(me.browser) == slot(0, day=2)
+    assert [r["runOn"] for r in state(me.browser)["runs"]] == ["2026-12-02", "2026-12-01", "2026-12-01"]
+
+
+def test_start_due_starts_later_the_same_day_if_the_time_was_missed(app):
+    """AP-6."""
+    me = enabled_creator(app, hours=[5])
+    add(me.browser)
+    assert start_due(app, at(23)) == 1
+    assert state(me.browser)["runs"][0]["runOn"] == "2026-12-01" and last_slot(me.browser) == slot(5)
+
+
+def test_when_two_times_were_missed_only_the_latest_runs(app, database):
+    """AP-6: missed slots aren't made up."""
+    me = enabled_creator(app, hours=[3, 11, 17])
+    three_topics(me.browser)
+    assert start_due(app, at(17, 40)) == 1
+    assert last_slot(me.browser) == slot(17)
+    end_the_run(database)
+    for later in (at(18), at(19), at(23)):
+        assert start_due(app, later) == 0
+    found = state(me.browser)
+    assert len(found["runs"]) == 1 and len(found["queue"]) == 2
+
+
+def test_a_time_missed_between_two_that_ran_is_not_made_up(app, database):
+    """AP-6."""
+    me = enabled_creator(app, hours=[3, 11, 17])
+    three_topics(me.browser)
+    assert start_due(app, at(3)) == 1
+    end_the_run(database)
+    assert start_due(app, at(17)) == 1  # the server was down at 11:00
+    end_the_run(database)
+    assert start_due(app, at(18)) == 0
+    found = state(me.browser)
+    assert len(found["runs"]) == 2 and len(found["queue"]) == 1
+
+
+def test_a_new_utc_day_starts_again_from_its_first_time(app, database):
+    """Yesterday's last slot was handled: nothing runs until today's first time has come."""
+    me = enabled_creator(app, hours=[3, 23])
+    three_topics(me.browser)
+    assert start_due(app, at(23, 5)) == 1
+    end_the_run(database)
+    for early in (at(0, 0, day=2), at(2, 59, day=2)):
+        assert start_due(app, early) == 0
+    assert last_slot(me.browser) == slot(23)
+    assert start_due(app, at(3, day=2)) == 1
+    assert last_slot(me.browser) == slot(3, day=2)
+
+
+def test_a_time_missed_yesterday_is_not_made_up_today(app, database):
+    """AP-6: a missed time runs later on the same UTC day only."""
+    me = enabled_creator(app, hours=[3, 23])
+    three_topics(me.browser)
+    assert start_due(app, at(3)) == 1
+    end_the_run(database)
+    # The server is down from before 23:00 until after midnight.
+    for early in (at(0, 0, day=2), at(2, 59, day=2)):
+        assert start_due(app, early) == 0
+    assert last_slot(me.browser) == slot(3) and len(state(me.browser)["runs"]) == 1
+    assert start_due(app, at(3, day=2)) == 1
+    assert len(state(me.browser)["runs"]) == 2
+
+
+def test_a_slot_waits_while_the_earlier_reel_is_still_being_made(app, database):
+    """AP-11."""
+    me = enabled_creator(app, hours=[3, 11])
+    three_topics(me.browser)
+    assert start_due(app, at(3)) == 1
+    for busy in (at(11), at(12)):
+        assert start_due(app, busy) == 0
+        assert last_slot(me.browser) == slot(3)  # the 11:00 slot stays open
+    assert projects_of(database, me.id) == 1 and len(state(me.browser)["queue"]) == 2
+    end_the_run(database)
+    assert start_due(app, at(13)) == 1  # the first hourly check after the earlier run ended
+    assert last_slot(me.browser) == slot(11)
+    end_the_run(database)
+    assert start_due(app, at(14)) == 0
+    assert len(state(me.browser)["runs"]) == 2
+
+
+def test_a_reel_that_outlasts_two_times_is_followed_by_one_reel_not_two(app, database):
+    """AP-11 with AP-6."""
+    me = enabled_creator(app, hours=[3, 4, 5])
+    three_topics(me.browser)
+    assert start_due(app, at(3)) == 1
+    assert start_due(app, at(4)) == 0
+    assert start_due(app, at(5)) == 0
+    end_the_run(database)
+    assert start_due(app, at(6)) == 1
+    assert last_slot(me.browser) == slot(5)
+    end_the_run(database)
+    assert start_due(app, at(7)) == 0
+    assert len(state(me.browser)["runs"]) == 2
+
+
+def test_a_reel_started_by_hand_makes_the_slot_wait_too(app, database):
+    """AP-11: one run at a time, whoever started it."""
+    me = enabled_creator(app, hours=[17])
+    three_topics(me.browser)
+    run_now(me.browser)
+    assert start_due(app, at(17)) == 0
+    assert last_slot(me.browser) is None and projects_of(database, me.id) == 1
+    end_the_run(database)
+    assert start_due(app, at(18)) == 1
+    assert last_slot(me.browser) == slot(17)
+
+
+def test_a_slot_still_waiting_at_midnight_is_dropped(app, database):
+    """AP-11: a waiting slot is dropped when 00:00 UTC comes first (decided 2026-12-02: making
+    up yesterday's slot would also start a Reel for anyone who turns the autopilot on in the
+    morning). Here the 22:00 Reel is still being made at 23:02 and ends before 00:02."""
+    me = enabled_creator(app, hours=[22, 23])
+    three_topics(me.browser)
+    assert start_due(app, at(22)) == 1
+    assert start_due(app, at(23)) == 0  # still being made
+    end_the_run(database)
+    assert start_due(app, at(0, day=2)) == 0
+    assert start_due(app, at(22, day=2)) == 1  # the schedule carries on the next day
+
+
+def test_the_next_slot_runs_while_an_earlier_reel_waits_for_approval(app):
+    """AP-5."""
+    me = enabled_creator(app, hours=[3, 11])
+    add(me.browser, SENNA)
+    add(me.browser)
+    assert start_due(app, at(3)) == 1
+    finish(app)
+    assert state(me.browser)["runs"][0]["status"] == "awaiting_approval"
+    assert start_due(app, at(11)) == 1
+    finish(app)
+    assert [r["status"] for r in state(me.browser)["runs"]] == ["awaiting_approval", "awaiting_approval"]
+
+
+def change_times(browser: Browser, hours: list[int], when: datetime) -> None:
+    """The creator saves these daily times at `when`."""
+    it_is(when)
+    res = browser.patch("/autopilot", {"runHoursUtc": hours})
+    assert res.status_code == 200, res.get_data(as_text=True)
+
+
+def test_a_time_added_before_a_slot_already_handled_does_not_run_today(app, database):
+    """AP-12."""
+    me = enabled_creator(app, hours=[17])
+    three_topics(me.browser)
+    assert start_due(app, at(17)) == 1
+    end_the_run(database)
+    change_times(me.browser, [9, 17], at(17, 40))
+    assert last_slot(me.browser) == slot(17)  # changing the times doesn't open the slot again
+    for later in (at(18), at(23)):
+        assert start_due(app, later) == 0
+    assert start_due(app, at(9, day=2)) == 1
+    assert last_slot(me.browser) == slot(9, day=2)
+
+
+def test_the_only_time_moved_earlier_after_it_ran_does_not_run_again_today(app, database):
+    """AP-12."""
+    me = enabled_creator(app, hours=[17])
+    three_topics(me.browser)
+    assert start_due(app, at(17)) == 1
+    end_the_run(database)
+    change_times(me.browser, [16], at(17, 40))
+    assert last_slot(me.browser) == slot(17)  # the last slot never moves back
+    assert start_due(app, at(18)) == 0
+    assert start_due(app, at(15, day=2)) == 0
+    assert start_due(app, at(16, day=2)) == 1
+
+
+def test_a_later_time_added_during_the_day_runs_when_it_comes(app, database):
+    """AP-12."""
+    me = enabled_creator(app, hours=[3])
+    three_topics(me.browser)
+    assert start_due(app, at(3)) == 1
+    end_the_run(database)
+    change_times(me.browser, [20, 3], at(12, 30))
+    assert last_slot(me.browser) == slot(3)
+    assert start_due(app, at(19)) == 0
+    assert start_due(app, at(20)) == 1
+    assert last_slot(me.browser) == slot(20)
+
+
+def test_a_time_removed_before_it_comes_does_not_run(app, database):
+    """AP-12."""
+    me = enabled_creator(app, hours=[3, 20])
+    three_topics(me.browser)
+    assert start_due(app, at(3)) == 1
+    end_the_run(database)
+    change_times(me.browser, [3], at(12, 30))
+    for later in (at(20), at(23)):
+        assert start_due(app, later) == 0
+    assert len(state(me.browser)["runs"]) == 1 and last_slot(me.browser) == slot(3)
+
+
+def test_a_time_added_after_its_hour_has_passed_does_not_run_today(app, database):
+    """AP-12: the schedule carries on from the next time still to come."""
+    me = enabled_creator(app, hours=[3])
+    three_topics(me.browser)
+    assert start_due(app, at(3)) == 1
+    end_the_run(database)
+    change_times(me.browser, [3, 11, 20], at(12, 30))
+    assert last_slot(me.browser) == slot(11)
+    for later in (at(13), at(19)):
+        assert start_due(app, later) == 0
+    assert start_due(app, at(20)) == 1
+    end_the_run(database)
+    # The next day every time has its Reel (the third finds the queue empty).
+    assert start_due(app, at(3, day=2)) == 1
+    end_the_run(database)
+    assert start_due(app, at(11, day=2)) == 0
+    assert len(state(me.browser)["runs"]) == 3 and last_slot(me.browser) == slot(11, day=2)
+
+
+@pytest.mark.parametrize("minute", [0, 59])
+def test_a_time_chosen_within_its_own_hour_has_passed(app, minute):
+    """AP-12: 11:00 chosen at 11:00 or at 11:59 is today's 11:00, and that has come."""
+    me = enabled_creator(app, hours=[3])
+    add(me.browser)
+    change_times(me.browser, [11], at(11, minute, second=minute))
+    assert last_slot(me.browser) == slot(11)
+    assert start_due(app, at(12)) == 0
+    assert start_due(app, at(11, day=2)) == 1
+
+
+def test_the_autopilot_first_set_up_after_its_time_has_passed_starts_the_next_day(app):
+    """AP-12: choosing 03:00 in the evening must not make a Reel within the hour."""
+    it_is(at(20, 15))
+    me = enabled_creator(app, hours=[3])
+    add(me.browser)
+    assert last_slot(me.browser) == slot(3)
+    for later in (at(21), at(23, 59)):
+        assert start_due(app, later) == 0
+    assert state(me.browser)["runs"] == []
+    assert start_due(app, at(3, day=2)) == 1
+
+
+def test_times_chosen_before_any_of_them_has_come_all_run_today(app, database):
+    """AP-12: nothing has passed, so nothing is marked."""
+    me = enabled_creator(app, hours=[17])
+    three_topics(me.browser)
+    change_times(me.browser, [3, 11], at(2, 59, second=59))
+    assert last_slot(me.browser) is None
+    assert start_due(app, at(3)) == 1
+    end_the_run(database)
+    assert start_due(app, at(11)) == 1
+
+
+def test_saving_the_same_times_again_changes_nothing(app, database):
+    """AP-12 with AP-6: only a change of the times moves the schedule on. Here 11:00 was missed
+    (the server was down) and still runs at the next check, though the creator saved the
+    settings screen in between."""
+    me = enabled_creator(app, hours=[3, 11])
+    three_topics(me.browser)
+    assert start_due(app, at(3)) == 1
+    end_the_run(database)
+    change_times(me.browser, [11, 3], at(12, 30))  # the same two times
+    it_is(at(12, 31))
+    assert me.browser.patch("/autopilot", {"mode": "auto", "autoRefill": False}).status_code == 200
+    assert last_slot(me.browser) == slot(3)
+    assert start_due(app, at(13)) == 1
+    assert last_slot(me.browser) == slot(11)
+
+
+def test_a_refused_change_of_the_times_moves_nothing(app):
+    me = creator(app)  # no channel connected
+    it_is(at(20, 15))
+    assert_error(me.browser.patch("/autopilot", {"enabled": True, "runHoursUtc": [3]}), 409, "not_connected")
+    assert_invalid(me.browser.patch("/autopilot", {"runHoursUtc": [3], "mode": "manual"}), "mode")
+    found = state(me.browser)["settings"]
+    assert found["runHoursUtc"] == [17] and found["lastSlotAt"] is None
+
+
+def test_switching_the_autopilot_off_and_on_does_not_repeat_a_slot(app, database):
+    me = enabled_creator(app, hours=[17])
+    three_topics(me.browser)
+    assert start_due(app, at(17)) == 1
+    end_the_run(database)
+    assert me.browser.patch("/autopilot", {"enabled": False}).status_code == 200
+    assert start_due(app, at(18)) == 0
+    assert me.browser.patch("/autopilot", {"enabled": True}).status_code == 200
+    assert start_due(app, at(19)) == 0
+    assert last_slot(me.browser) == slot(17)
+    assert start_due(app, at(17, day=2)) == 1
 
 
 def test_start_due_skips_an_autopilot_that_is_off(app):
@@ -1038,73 +1697,56 @@ def test_start_due_skips_an_autopilot_that_is_off(app):
     connect(me.browser)
     add(me.browser)
     assert start_due(app, TUESDAY) == 0
-    me.browser.patch("/autopilot", {"enabled": True})
+    me.browser.patch("/autopilot", {"enabled": True, "autoRefill": False})
     me.browser.patch("/autopilot", {"enabled": False})
     assert start_due(app, TUESDAY) == 0
     found = state(me.browser)
-    assert found["runs"] == [] and len(found["queue"]) == 1 and found["settings"]["lastRunOn"] is None
+    assert found["runs"] == [] and len(found["queue"]) == 1 and found["settings"]["lastSlotAt"] is None
 
 
 @pytest.mark.parametrize("column", ["disabled_at", "deleted_at"])
 def test_start_due_skips_disabled_and_deleted_accounts(app, database, column):
-    me = enabled_creator(app, hour=0)
+    me = enabled_creator(app, hours=[0], refill=True)
     add(me.browser)
     database.run(f"UPDATE users SET {column} = now() WHERE id = :u", u=me.id)  # noqa: S608 - a fixed name
     assert start_due(app, TUESDAY) == 0
     assert database.value("SELECT status FROM autopilot_topics WHERE user_id = :u", u=me.id) == "queued"
     assert database.value("SELECT count(*) FROM projects WHERE user_id = :u", u=me.id) == 0
-    assert database.value("SELECT count(*) FROM jobs WHERE user_id = :u", u=me.id) == 0
-    # Back again (an admin enables the account): the day's Reel starts at the next check.
+    assert database.value("SELECT count(*) FROM jobs WHERE user_id = :u", u=me.id) == 0  # no refill either
+    # Back again (an admin enables the account): the slot's Reel starts at the next check.
     database.run(f"UPDATE users SET {column} = NULL WHERE id = :u", u=me.id)  # noqa: S608
     assert start_due(app, TUESDAY) == 1
 
 
-def test_start_due_with_an_empty_queue_marks_the_day(app):
-    """AP-1: the day is skipped."""
-    me = enabled_creator(app, hour=9)
-    assert start_due(app, TUESDAY) == 0
+def test_start_due_with_an_empty_queue_skips_the_slot(app):
+    """AP-1."""
+    me = enabled_creator(app, hours=[9, 20])
+    assert start_due(app, at(9)) == 0
     found = state(me.browser)
-    assert found["settings"]["lastRunOn"] == "2026-12-01" and found["runs"] == []
+    assert last_slot(me.browser) == slot(9) and found["runs"] == []
     assert found["settings"]["enabled"] is True
-    # A topic added later that day waits for tomorrow.
+    # A topic added later waits for the next daily time, not for the next hourly check.
     add(me.browser)
-    assert start_due(app, TUESDAY.replace(hour=20)) == 0
+    assert start_due(app, at(10)) == 0
     assert len(state(me.browser)["queue"]) == 1
-    assert start_due(app, WEDNESDAY) == 1
-
-
-def test_start_due_still_runs_while_yesterdays_reel_waits_for_approval(app):
-    """AP-5."""
-    me = enabled_creator(app, hour=0)
-    add(me.browser, SENNA)
-    add(me.browser)
-    assert start_due(app, TUESDAY) == 1
-    finish(app)
-    assert state(me.browser)["runs"][0]["status"] == "awaiting_approval"
-    assert start_due(app, WEDNESDAY) == 1
-    finish(app)
-    assert [r["status"] for r in state(me.browser)["runs"]] == ["awaiting_approval", "awaiting_approval"]
-
-
-def test_start_due_does_not_start_a_second_run_while_one_is_under_way(app, database):
-    me = enabled_creator(app, hour=0)
-    add(me.browser, SENNA)
-    add(me.browser)
-    assert start_due(app, TUESDAY) == 1
-    assert start_due(app, WEDNESDAY) == 0  # yesterday's is still being made
-    assert database.value("SELECT count(*) FROM projects WHERE user_id = :u", u=me.id) == 1
-    assert [t["subject"] for t in state(me.browser)["queue"]] == ["Pelé"]
+    assert start_due(app, at(20)) == 1
 
 
 def test_start_due_starts_every_creator_who_is_due(app):
-    early, late, off = enabled_creator(app, hour=6), enabled_creator(app, hour=20), creator(app)
-    for who in (early, late, off):
+    early, late, off = enabled_creator(app, hours=[6]), enabled_creator(app, hours=[20]), creator(app)
+    both = enabled_creator(app, hours=[6, 20])
+    for who in (early, late, off, both):
         add(who.browser)
-    assert start_due(app, TUESDAY.replace(hour=12)) == 1
+        add(who.browser, subject="Garrincha")
+    assert start_due(app, at(12)) == 2
     assert state(early.browser)["runs"][0]["status"] == "running"
+    assert state(both.browser)["runs"][0]["status"] == "running"
     assert state(late.browser)["runs"] == [] and state(off.browser)["runs"] == []
-    assert start_due(app, TUESDAY.replace(hour=20)) == 1
+    finish(app)
+    assert start_due(app, at(20)) == 2
     assert state(late.browser)["runs"][0]["status"] == "running"
+    assert len(state(both.browser)["runs"]) == 2 and len(state(early.browser)["runs"]) == 1
+    assert state(off.browser)["runs"] == []
 
 
 def break_the_start_for(monkeypatch, subject: str):
@@ -1120,7 +1762,7 @@ def break_the_start_for(monkeypatch, subject: str):
 
 
 def test_start_due_one_creators_failure_does_not_stop_the_others(app, database, monkeypatch):
-    broken, fine, also_fine = (enabled_creator(app, hour=0) for _ in range(3))
+    broken, fine, also_fine = (enabled_creator(app, hours=[0]) for _ in range(3))
     add(fine.browser)
     add(broken.browser, subject="Boom")
     add(also_fine.browser, SENNA)
@@ -1138,69 +1780,155 @@ def test_start_due_one_creators_failure_does_not_stop_the_others(app, database, 
 
 def test_start_due_tries_again_at_the_next_check_after_an_unexpected_fault(app, monkeypatch):
     """A fault that is nobody's refusal (the database or Redis hiccups at 17:02) leaves no
-    failed topic and no reason on the screen, so the day must not count as run."""
-    me = enabled_creator(app, hour=0)
+    failed topic and no reason on the screen, so the slot must not count as handled."""
+    me = enabled_creator(app, hours=[17])
     add(me.browser, subject="Boom")
     mend = break_the_start_for(monkeypatch, "Boom")
-    assert start_due(app, TUESDAY) == 0
+    assert start_due(app, at(17)) == 0
     mend()
-    assert state(me.browser)["runs"] == []
-    assert start_due(app, TUESDAY.replace(hour=18)) == 1, "the day was marked as run although nothing started"
-    assert state(me.browser)["runs"][0]["status"] == "running"
+    assert state(me.browser)["runs"] == [] and last_slot(me.browser) is None
+    assert start_due(app, at(18)) == 1, "the slot was marked as handled although nothing started"
+    assert state(me.browser)["runs"][0]["status"] == "running" and last_slot(me.browser) == slot(17)
 
 
-def test_a_run_started_by_hand_does_not_use_up_the_days_scheduled_run(app):
-    me = enabled_creator(app, hour=17)
-    add(me.browser)
-    add(me.browser, subject="Garrincha")
-    add(me.browser, subject="Zico")
+def test_a_refill_that_breaks_does_not_stop_the_reel_or_the_other_creators(app, monkeypatch):
+    first, second = (enabled_creator(app, hours=[17], refill=True) for _ in range(2))
+    add(first.browser)
+    add(second.browser)
+
+    def explode(user):
+        raise RuntimeError("a fault nobody planned for")
+
+    monkeypatch.setattr(autopilot, "suggest", explode)
+    assert start_due(app, at(17)) == 2
+    for who in (first, second):
+        assert state(who.browser)["runs"][0]["status"] == "running" and last_slot(who.browser) == slot(17)
+
+
+def test_a_run_started_by_hand_does_not_use_up_a_scheduled_slot(app):
+    me = enabled_creator(app, hours=[17])
+    three_topics(me.browser)
     run_now(me.browser)
-    assert state(me.browser)["settings"]["lastRunOn"] is None
-    # Refused because one is being made: that doesn't use the day up either.
+    assert last_slot(me.browser) is None
+    # Refused because one is being made: that doesn't use a slot up either.
     assert_error(me.browser.post("/autopilot/run"), 409, "not_started")
-    assert state(me.browser)["settings"]["lastRunOn"] is None
+    assert last_slot(me.browser) is None
     finish(app)
-    assert start_due(app, WEDNESDAY) == 1
-    assert state(me.browser)["settings"]["lastRunOn"] == "2026-12-02"
+    assert start_due(app, TUESDAY) == 1
+    assert last_slot(me.browser) == slot(17)
     assert len(state(me.browser)["runs"]) == 2
 
 
+# ---------------------------------------------------------------- two starts at the same moment
+
+
 def test_two_starts_at_the_same_moment_make_one_reel(app, database, monkeypatch):
-    """One run at a time: a second start arriving while the first is between choosing the topic
-    and creating its project (two tabs, or the hourly task and the button) must find the topic
-    taken."""
+    """One run at a time: a second start arriving while the first is between taking the
+    creator's settings and creating the project (two tabs, or the hourly task and the button)
+    must find the topic taken."""
     from reelforge_api.extensions import db
     from reelforge_api.models import User
 
-    from .render_support import in_another_thread
-
     me = creator(app)
     add(me.browser)
-    real = autopilot.settings_for
-    calls = {"locked": 0, "second": None}
+    add(me.browser, SENNA)
 
     def second_start():
-        with app.app_context():
-            started_topic = autopilot.start_next(db.session.get(User, me.id))
-            return None if started_topic is None else started_topic.status
+        started_topic = autopilot.start_next(db.session.get(User, me.id))
+        return None if started_topic is None else started_topic.status
+
+    box = while_the_first_start_holds_the_lock(app, database, monkeypatch, second_start)
+    res = me.browser.post("/autopilot/run")
+    assert res.status_code == 202, res.get_data(as_text=True)
+    second = result_of(box)
+    made = projects_of(database, me.id)
+    scripts = database.value("SELECT count(*) FROM jobs WHERE user_id = :u AND type = 'script'", u=me.id)
+    assert (made, scripts, second) == (1, 1, None), f"{made} Reels were started at once ({second})"
+    assert balance(me.browser) == 100 - COSTS["script"]
+    assert subjects(state(me.browser)["queue"]) == ["Ayrton Senna"]
+
+
+def test_a_second_hourly_check_arriving_while_the_first_starts_the_reel_starts_nothing(
+    app, database, monkeypatch
+):
+    me = enabled_creator(app, hours=[17])
+    add(me.browser)
+    add(me.browser, SENNA)
+    box = while_the_first_start_holds_the_lock(
+        app, database, monkeypatch, lambda: autopilot.start_due(at(17))
+    )
+    assert start_due(app, at(17)) == 1
+    assert result_of(box) == 0
+    scripts = database.value("SELECT count(*) FROM jobs WHERE user_id = :u AND type = 'script'", u=me.id)
+    assert (projects_of(database, me.id), scripts) == (1, 1)
+    assert balance(me.browser) == 100 - COSTS["script"]
+    assert subjects(state(me.browser)["queue"]) == ["Ayrton Senna"] and last_slot(me.browser) == slot(17)
+
+
+def test_two_hourly_checks_that_both_found_the_slot_open_make_one_reel(app, database, monkeypatch):
+    """Both checks read who is due before either has started anything: the second to reach the
+    creator's settings finds the slot handled."""
+    from .render_support import in_another_thread
+
+    me = enabled_creator(app, hours=[17], refill=True)
+    add(me.browser)
+    add(me.browser, SENNA)
+    real = autopilot.settings_for
+    seen: dict = {}
 
     def settings_for(user_id, *, lock: bool = False):
-        if lock:
-            calls["locked"] += 1
-            if calls["locked"] == 2:  # the first start has chosen its topic and let go of the lock
-                calls["second"] = in_another_thread(second_start)
+        if lock and "other" not in seen:
+            seen["other"] = None
+            seen["other"] = in_another_thread(start_due, app, at(17))  # start to finish, meanwhile
         return real(user_id, lock=lock)
 
     monkeypatch.setattr(autopilot, "settings_for", settings_for)
-    res = me.browser.post("/autopilot/run")
-    monkeypatch.setattr(autopilot, "settings_for", real)
-    made = database.value("SELECT count(*) FROM projects WHERE user_id = :u", u=me.id)
+    first = start_due(app, at(17))
+    assert (seen["other"], first) == (1, 0)
     scripts = database.value("SELECT count(*) FROM jobs WHERE user_id = :u AND type = 'script'", u=me.id)
-    assert (made, scripts) == (
-        1,
-        1,
-    ), f"{made} Reels were started for one topic ({res.status_code}, {calls['second']})"
+    assert (projects_of(database, me.id), scripts) == (1, 1)
+    assert suggestion_jobs(database, me.id) == 1  # and the low queue is refilled once
     assert balance(me.browser) == 100 - COSTS["script"]
+    found = state(me.browser)
+    assert len(found["runs"]) == 1 and subjects(found["queue"]) == ["Ayrton Senna"]
+
+
+def test_two_refills_at_the_same_moment_ask_for_suggestions_once(app, database, monkeypatch):
+    """Two hourly checks (or the hourly check and a retry of it) both find the queue low and no
+    suggestions asked for: "at most once every 5 hours" must hold for them too. The second waits
+    for the creator's settings row, then finds the first one's request (BUG-097)."""
+    me = enabled_creator(app, hours=[17], refill=True)
+    real = autopilot.suggest
+    box: dict = {}
+
+    def run_second():
+        try:
+            box["value"] = refill(app, me.id)
+        except BaseException as e:  # noqa: BLE001 - raised again by result_of
+            box["error"] = e
+
+    def suggest_while_another_refill_waits(user):
+        if "thread" not in box:
+            box["thread"] = thread = threading.Thread(target=run_second)
+            thread.start()
+            wait_until(
+                lambda: (
+                    not thread.is_alive()
+                    or database.value(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                    )
+                    > 0
+                ),
+                "the second refill reaching the locked settings row",
+            )
+        return real(user)
+
+    monkeypatch.setattr(autopilot, "suggest", suggest_while_another_refill_waits)
+    first = refill(app, me.id)
+    second = result_of(box)
+    asked = suggestion_jobs(database, me.id)
+    assert (asked, first, second) == (1, True, False), f"asked {asked} times ({first}, {second})"
 
 
 def test_the_scheduled_tasks_run_the_daily_start_and_the_advance(app, monkeypatch):
@@ -1215,12 +1943,234 @@ def test_the_scheduled_tasks_run_the_daily_start_and_the_advance(app, monkeypatc
     assert advance["schedule"] == crontab(minute="*/2")
     assert start["options"]["queue"] == advance["options"]["queue"] == "maintenance"
 
-    me = enabled_creator(app, hour=0)
+    me = enabled_creator(app, hours=[0])
     add(me.browser)
+    it_is(at(0, 2))  # the task takes the time from the schedule's clock
     with app.app_context():
         assert autopilot_start() == 1
         assert autopilot_advance() == 1
     assert state(me.browser)["runs"][0]["status"] == "running"
+    assert last_slot(me.browser) == slot(0)
+
+
+# ---------------------------------------------------------------- the automatic refill
+
+
+def refill(app, user_id: str) -> bool:
+    """What the hourly task does for a creator after its slot's Reel: True if suggestions were
+    asked for."""
+    from reelforge_api.extensions import db
+    from reelforge_api.models import User
+
+    with app.app_context():
+        return autopilot.refill_if_low(db.session.get(User, user_id))
+
+
+REFILL_CASES = [
+    ([17], 1, 14),
+    ([17], 2, None),
+    ([3, 17], 3, 14),
+    ([3, 17], 4, None),
+    ([3, 11, 17], 5, 21),
+    ([3, 11, 17], 6, None),
+    ([0, 6, 12, 18], 7, 28),
+    ([0, 6, 12, 18], 8, None),
+]
+
+
+@pytest.mark.parametrize(
+    ("hours", "queued", "asked_for"),
+    REFILL_CASES,
+    ids=[f"{len(h)} a day, {q} queued" for h, q, _ in REFILL_CASES],
+)
+def test_the_queue_is_refilled_when_fewer_than_two_days_of_topics_are_left(
+    app, database, hours, queued, asked_for
+):
+    me = enabled_creator(app, hours=hours, refill=True)
+    for n in range(queued):
+        insert_topic(database, me.id, subject=f"Queued {n}", position=n + 1)
+    for n in range(10):  # Reels already made are not topics in hand
+        insert_topic(database, me.id, "published", subject=f"Made {n}", run_on="2026-11-30")
+    assert refill(app, me.id) is (asked_for is not None)
+    if asked_for is None:
+        assert suggestion_jobs(database, me.id) == 0 and jobs.manual_queue == []
+        return
+    sent = database.value("SELECT input FROM jobs WHERE type = 'autopilot_topics' AND user_id = :u", u=me.id)
+    # A week of topics for each daily time, in the creator's mix, and told what was made already.
+    assert sum(sent["mix"].values()) == asked_for and sent["mix"]["football"] > sent["mix"]["cricket"]
+    assert "Made 0: A story" in sent["avoid"]
+    run_jobs(app)
+    assert len(state(me.browser)["queue"]) == queued + asked_for
+    assert balance(me.browser) == 100  # free, as by hand
+
+
+def test_the_refill_is_asked_for_at_most_once_in_five_hours(app, database):
+    me, other = enabled_creator(app, refill=True), enabled_creator(app, refill=True)
+    assert refill(app, me.id) is True
+    run_jobs(app)
+    # The creator removes every suggestion: the queue is low again.
+    database.run("DELETE FROM autopilot_topics WHERE user_id = :u", u=me.id)
+    assert refill(app, me.id) is False
+
+    def asked(ago: str) -> None:
+        database.run(
+            f"UPDATE jobs SET queued_at = now() - interval '{ago}' "  # noqa: S608 - a fixed text
+            "WHERE user_id = :u AND type = 'autopilot_topics'",
+            u=me.id,
+        )
+
+    asked("4 hours 59 minutes")
+    assert refill(app, me.id) is False
+    assert refill(app, other.id) is True  # another creator's wait is their own
+    asked("5 hours 1 minute")
+    assert refill(app, me.id) is True
+    assert suggestion_jobs(database, me.id) == 2 and suggestion_jobs(database, other.id) == 1
+
+
+def test_suggestions_that_failed_are_asked_for_again_at_the_next_hourly_check(app, database, monkeypatch):
+    me = enabled_creator(app, hours=[17], refill=True)
+    answer_with(monkeypatch, {"topics": []})  # nothing usable comes back
+    assert start_due(app, at(5)) == 0
+    run_jobs(app)
+    assert database.value("SELECT state FROM jobs WHERE user_id = :u", u=me.id) == "failed"
+    monkeypatch.undo()
+    assert start_due(app, at(6)) == 0
+    assert suggestion_jobs(database, me.id) == 2
+    run_jobs(app)
+    assert len(state(me.browser)["queue"]) == 14
+    # Answered: not asked again.
+    database.run("DELETE FROM autopilot_topics WHERE user_id = :u", u=me.id)
+    assert start_due(app, at(7)) == 0
+    assert suggestion_jobs(database, me.id) == 2
+
+
+def test_the_refill_is_checked_every_hour_whether_or_not_a_time_has_come(app, database):
+    me = enabled_creator(app, hours=[17], refill=True)
+    off = creator(app)
+    state(off.browser)  # the autopilot off, the refill on by default
+    assert start_due(app, at(5)) == 0
+    assert suggestion_jobs(database, me.id) == 1 and last_slot(me.browser) is None
+    assert suggestion_jobs(database, off.id) == 0
+    assert start_due(app, at(6)) == 0
+    assert suggestion_jobs(database, me.id) == 1  # asked already, not yet answered
+
+
+def test_the_refill_counts_only_topics_in_the_creators_mix(app, database):
+    """Topics in a sport with no share are never made by a daily time, so they are not topics
+    in hand."""
+    me = enabled_creator(app, hours=[17], refill=True, mix={"football": 0, "f1": 0, "cricket": 100})
+    for n in range(5):
+        insert_topic(database, me.id, subject=f"Football {n}", position=n + 1)
+    insert_topic(database, me.id, category="cricket", subject="One cricket topic", position=9)
+    assert refill(app, me.id) is True
+    sent = database.value("SELECT input FROM jobs WHERE type = 'autopilot_topics' AND user_id = :u", u=me.id)
+    assert sent["mix"] == {"cricket": 14}
+    other = enabled_creator(app, hours=[17], refill=True, mix={"football": 0, "f1": 0, "cricket": 100})
+    for n in range(2):
+        insert_topic(database, other.id, category="cricket", subject=f"Cricket {n}", position=n + 1)
+    assert refill(app, other.id) is False
+
+
+def test_suggestions_asked_for_by_hand_count_as_the_refill(app, database):
+    me = enabled_creator(app, hours=[3, 11, 17], refill=True)
+    assert me.browser.post("/autopilot/topics/suggest").status_code == 202  # not answered yet
+    assert refill(app, me.id) is False
+    assert suggestion_jobs(database, me.id) == 1
+
+
+def test_no_refill_when_it_is_switched_off_or_the_autopilot_is_off(app, database):
+    me = enabled_creator(app, hours=[17], refill=False)
+    assert refill(app, me.id) is False
+    assert start_due(app, at(17)) == 0
+    assert suggestion_jobs(database, me.id) == 0
+    # The refill on, the autopilot off: nothing is asked for on the creator's behalf.
+    assert me.browser.patch("/autopilot", {"autoRefill": True, "enabled": False}).status_code == 200
+    assert refill(app, me.id) is False
+    assert start_due(app, at(18)) == 0
+    assert suggestion_jobs(database, me.id) == 0 and jobs.manual_queue == []
+    assert me.browser.patch("/autopilot", {"enabled": True}).status_code == 200
+    assert refill(app, me.id) is True
+
+
+def test_an_empty_queue_is_refilled_for_the_next_slot(app, database):
+    """AP-1 with the automatic refill on."""
+    me = enabled_creator(app, hours=[9, 20], refill=True)
+    assert start_due(app, at(9)) == 0
+    assert last_slot(me.browser) == slot(9) and suggestion_jobs(database, me.id) == 1
+    run_jobs(app)
+    assert len(state(me.browser)["queue"]) == 14
+    assert start_due(app, at(10)) == 0  # the skipped slot isn't made up
+    assert start_due(app, at(20)) == 1
+    found = state(me.browser)
+    assert len(found["runs"]) == 1 and len(found["queue"]) == 13
+
+
+def test_with_the_refill_three_reels_a_day_never_run_out_of_topics(app, database):
+    me = enabled_creator(app, hours=[3, 11, 17], refill=True)
+    add(me.browser)  # one topic: the second slot would find the queue empty
+    made = 0
+    for day in (1, 2, 3):
+        for hour in (3, 11, 17):
+            made += start_due(app, at(hour, day=day))
+            run_jobs(app)  # the workers: the script, and the suggestions when asked for
+            end_the_run(database)
+    assert made == 9
+    found = state(me.browser)
+    assert len(found["runs"]) == 9 and len(found["queue"]) == 1 + 21 - 9
+    assert suggestion_jobs(database, me.id) == 1
+
+
+def the_hourly_limit_is_reached_after(monkeypatch, allowed: int) -> dict:
+    """The creator's language-model requests are refused (429, API design 4) once `allowed` more
+    have been made. Setting "lifted" in the returned box ends that: the hour has passed."""
+    real, box = ratelimit.hit, {"left": allowed}
+
+    def hit(scope, *args, **kwargs):
+        if scope != "llm" or box.get("lifted"):
+            return real(scope, *args, **kwargs)
+        box["left"] -= 1
+        if box["left"] < 0:
+            raise ApiError(429, "rate_limited", "Too many attempts. Please wait a little and try again.")
+        return None
+
+    monkeypatch.setattr(ratelimit, "hit", hit)
+    return box
+
+
+def test_a_refill_refused_by_the_hourly_limit_does_not_break_the_run(app, database, monkeypatch):
+    me = enabled_creator(app, hours=[17], refill=True)
+    add(me.browser)
+    the_hourly_limit_is_reached_after(monkeypatch, 1)  # the Reel's script is the last one allowed
+    assert start_due(app, at(17)) == 1
+    found = state(me.browser)
+    [run] = found["runs"]
+    assert run["status"] == "running" and run["error"] is None
+    assert get_project(me.browser, run["projectId"])["status"] == "scripting"
+    assert found["settings"]["enabled"] is True and last_slot(me.browser) == slot(17)
+    # Nothing of the refused refill is left: no job, nothing reserved, nothing waiting to run.
+    kinds = database.rows("SELECT type FROM jobs WHERE user_id = :u", u=me.id)
+    assert [k["type"] for k in kinds] == ["script"]
+    assert len(jobs.manual_queue) == 1 and balance(me.browser) == 100 - COSTS["script"]
+    # The Reel goes on to be made.
+    finish(app)
+    assert topic_of(me.browser, run["id"])["status"] == "awaiting_approval"
+
+
+def test_a_refused_refill_is_asked_for_again_at_the_next_hourly_check(app, database, monkeypatch):
+    """`refill_if_low`: "Refusals (the hourly limit, no model) are left for the next hourly
+    check." With one daily time, waiting for the next slot instead means the next day's Reel
+    finds the queue empty."""
+    me = enabled_creator(app, hours=[17], refill=True)
+    add(me.browser)
+    limit = the_hourly_limit_is_reached_after(monkeypatch, 1)
+    assert start_due(app, at(17)) == 1
+    assert suggestion_jobs(database, me.id) == 0  # refused
+    end_the_run(database)
+    limit["lifted"] = True  # an hour later
+    assert start_due(app, at(18)) == 0
+    assert (
+        suggestion_jobs(database, me.id) == 1
+    ), "the queue is empty and no suggestions were asked for at the next hourly check"
 
 
 # ---------------------------------------------------------------- a run, step by step
@@ -1444,25 +2394,26 @@ def test_a_failed_caption_job_in_automatic_mode_still_publishes(app, monkeypatch
 # ---------------------------------------------------------------- AP-2: credits
 
 
-def test_no_credits_at_the_daily_start_fails_the_topic_and_the_autopilot_stays_on(app, database):
-    me = enabled_creator(app, hour=0)
+def test_no_credits_at_a_daily_time_fails_the_topic_and_the_autopilot_stays_on(app, database):
+    me = enabled_creator(app, hours=[9, 20])
     add(me.browser)
     add(me.browser, SENNA)
     set_balance(database, me.id, 0)
-    assert start_due(app, WEDNESDAY) == 0
+    assert start_due(app, at(9, 30)) == 0
     found = state(me.browser)
     [failed] = found["runs"]
     assert failed["subject"] == "Pelé" and failed["status"] == "failed"
     assert failed["error"] == "This needs 1 credits; you have 0."
-    assert found["settings"]["enabled"] is True and found["settings"]["lastRunOn"] == "2026-12-02"
+    assert found["settings"]["enabled"] is True and last_slot(me.browser) == slot(9)
     assert database.value("SELECT count(*) FROM projects WHERE user_id = :u", u=me.id) == 0
     assert database.value("SELECT count(*) FROM jobs WHERE user_id = :u", u=me.id) == 0
-    # Not repeated every hour: the next topic waits for tomorrow.
-    assert start_due(app, WEDNESDAY.replace(hour=20)) == 0
-    assert [t["subject"] for t in state(me.browser)["queue"]] == ["Ayrton Senna"]
-    # Tomorrow, with credits again, it carries on.
+    # Not repeated every hour: the next topic waits for the next daily time.
+    for later in (at(10), at(19)):
+        assert start_due(app, later) == 0
+    assert subjects(state(me.browser)["queue"]) == ["Ayrton Senna"]
+    # Then, with credits again, it carries on.
     set_balance(database, me.id, 50)
-    assert start_due(app, datetime(2026, 12, 3, 9, tzinfo=UTC)) == 1
+    assert start_due(app, at(20)) == 1
 
 
 def test_no_credits_for_generate_fails_the_topic(app, database):
@@ -1482,7 +2433,7 @@ def test_no_credits_for_generate_fails_the_topic(app, database):
 
 
 def test_no_credits_for_the_render_fails_the_topic(app, database):
-    me = enabled_creator(app, hour=0)
+    me = enabled_creator(app, hours=[0])
     add(me.browser)
     run = run_now(me.browser)
     drive_to(app, me.browser, run["projectId"], "ready")
@@ -2146,7 +3097,7 @@ def test_l7_skip_keeps_the_reel_clears_the_reason_and_publishes_nothing(app):
     assert get_project(me.browser, run["projectId"])["status"] == "rendered"  # the Reel stays in the library
 
 
-# ---------------------------------------------------------------- the database (migration 0003)
+# ---------------------------------------------------------------- the database (migrations 0003, 0004)
 
 
 def test_the_tables_refuse_values_the_api_never_writes(app, database):
@@ -2154,7 +3105,14 @@ def test_the_tables_refuse_values_the_api_never_writes(app, database):
     state(me.browser)  # creates the settings row
     for column, value in (
         ("mode", "'manual'"),
-        ("run_hour_utc", "24"),
+        ("run_hours_utc", "'{}'"),  # one to four daily times, each a whole hour of the day
+        ("run_hours_utc", "'{24}'"),
+        ("run_hours_utc", "'{-1}'"),
+        ("run_hours_utc", "'{3,24}'"),
+        ("run_hours_utc", "'{1,2,3,4,5}'"),
+        ("run_hours_utc", "NULL"),
+        ("mix", "NULL"),
+        ("auto_refill", "NULL"),
         ("target_seconds", "45"),
         ("visibility", "'x'"),
     ):
@@ -2187,7 +3145,7 @@ def test_an_accounts_autopilot_goes_with_the_account_and_a_purged_reel_leaves_th
     assert database.value("SELECT count(*) FROM autopilot_settings") == 0
 
 
-def test_migration_0003_can_be_undone_and_reapplied(app, database):
+def test_migrations_0004_and_0003_can_be_undone_and_reapplied(app, database):
     from flask_migrate import downgrade, upgrade
 
     from reelforge_api.extensions import db
@@ -2229,7 +3187,7 @@ def test_migration_0003_can_be_undone_and_reapplied(app, database):
             upgrade()
             db.session.rollback()
     assert exists("autopilot_topics") and exists("autopilot_settings")
-    assert database.value("SELECT version_num FROM alembic_version") == "0003"
+    assert database.value("SELECT version_num FROM alembic_version") == "0004"
     assert new_job("autopilot_topics") == 1
     for known in (
         "ideas",
@@ -2249,3 +3207,182 @@ def test_migration_0003_can_be_undone_and_reapplied(app, database):
     assert get_project(me.browser, run["projectId"])["status"] == "draft"
     found = state(me.browser)
     assert found["queue"] == [] and found["runs"] == [] and found["settings"]["enabled"] is False
+    assert found["settings"]["runHoursUtc"] == [17] and found["settings"]["mix"] == autopilot.DEFAULT_MIX
+
+
+# The week of the one-Reel-a-day design: football on four days, Formula 1 on two, cricket on one.
+OLD_WEEK = {
+    "0": "football",
+    "1": "f1",
+    "2": "football",
+    "3": "cricket",
+    "4": "football",
+    "5": "f1",
+    "6": "football",
+}
+
+
+def migration_0004():
+    path = Path(__file__).resolve().parents[1] / "migrations" / "versions" / "0004_autopilot_slots.py"
+    spec = importlib.util.spec_from_file_location("migration_0004_autopilot_slots", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ROTATIONS = [
+    # The week every creator was given, never changed: the new default, not its own shares.
+    (OLD_WEEK, {"football": 75, "f1": 10, "cricket": 15}),
+    # The same days for each sport on other weekdays is the creator's own choice. 4, 2 and 1 days
+    # of 7 are 57.14, 28.57 and 14.29: the point lost to rounding goes to Formula 1.
+    (
+        {
+            "0": "f1",
+            "1": "football",
+            "2": "football",
+            "3": "cricket",
+            "4": "football",
+            "5": "f1",
+            "6": "football",
+        },
+        {"football": 57, "f1": 29, "cricket": 14},
+    ),
+    (dict.fromkeys("0123456", "football"), {"football": 100, "f1": 0, "cricket": 0}),
+    ({**dict.fromkeys("0123456", "football"), "3": "cricket"}, {"football": 86, "f1": 0, "cricket": 14}),
+    ({"0": "football", "1": "football", "2": "f1"}, {"football": 67, "f1": 33, "cricket": 0}),
+    ({"0": "tennis", "1": "cricket", "2": None}, {"football": 0, "f1": 0, "cricket": 100}),
+    # Nothing to go by: the new default.
+    ({}, {"football": 75, "f1": 10, "cricket": 15}),
+    (None, {"football": 75, "f1": 10, "cricket": 15}),
+    ({"0": "tennis", "1": None}, {"football": 75, "f1": 10, "cricket": 15}),
+]
+
+
+@pytest.mark.parametrize(("rotation", "mix"), ROTATIONS, ids=[str(r)[:40] for r, _ in ROTATIONS])
+def test_mix_from_rotation_gives_each_sport_its_share_of_the_week(rotation, mix):
+    before = None if rotation is None else dict(rotation)
+    assert migration_0004().mix_from_rotation(rotation) == mix
+    assert rotation == before
+
+
+def test_mix_from_rotation_always_adds_up_to_100():
+    mix_from_rotation = migration_0004().mix_from_rotation
+    weeks = [w for w in itertools.product(range(8), repeat=3) if sum(w) == 7]
+    assert len(weeks) == 36
+    for days in weeks:
+        week = [sport for sport, count in zip(SPORTS, days, strict=True) for _ in range(count)]
+        mix = mix_from_rotation({str(day): sport for day, sport in enumerate(week)})
+        assert set(mix) == set(SPORTS) and sum(mix.values()) == 100, (days, mix)
+        for sport, count in zip(SPORTS, days, strict=True):
+            assert isinstance(mix[sport], int) and abs(mix[sport] - count * 100 / 7) < 1, (days, mix)
+            assert (mix[sport] == 0) == (count == 0), (days, mix)
+    # Three sports with a day each: no share is lost.
+    assert sorted(mix_from_rotation({"0": "football", "1": "f1", "2": "cricket"}).values()) == [33, 33, 34]
+
+
+def test_migration_0004_converts_the_one_a_day_settings_and_can_be_undone(app, database):
+    import json
+    from datetime import date
+
+    from flask_migrate import downgrade, upgrade
+
+    from reelforge_api.extensions import db
+
+    # Four creators as the new design has them.
+    late = enabled_creator(app, hours=[23])
+    assert start_due(app, at(23, 59)) == 0  # an empty queue: the 23:00 slot is handled
+    many = enabled_creator(
+        app, hours=[3, 11, 17], mode="auto", tone=TONES[-1], mix={"football": 50, "f1": 30, "cricket": 20}
+    )
+    add(many.browser)
+    add(many.browser, SENNA)
+    assert start_due(app, at(11, 30, day=2)) == 1
+    assert last_slot(many.browser) == slot(11, day=2) and last_slot(late.browser) == slot(23)
+    untouched, never_opened = creator(app), creator(app)
+    state(untouched.browser)  # the settings row with every default; `never_opened` has no row yet
+
+    def settings_rows() -> dict[str, dict]:
+        return {str(r["user_id"]): r for r in database.rows("SELECT * FROM autopilot_settings")}
+
+    def as_it_was(user_id: str, hour: int, rotation: dict, ran_on: str | None) -> None:
+        changed = database.run(
+            "UPDATE autopilot_settings SET run_hour_utc = :h, rotation = CAST(:r AS jsonb), "
+            "last_run_on = CAST(:d AS date) WHERE user_id = :u",
+            u=user_id,
+            h=hour,
+            r=json.dumps(rotation),
+            d=ran_on,
+        )
+        assert changed == 1
+
+    with app.app_context():
+        try:
+            downgrade(revision="0003")
+            db.session.rollback()
+            assert database.value("SELECT version_num FROM alembic_version") == "0003"
+            old = settings_rows()
+            assert set(old) == {late.id, many.id, untouched.id}
+            for row in old.values():
+                assert {"run_hour_utc", "rotation", "last_run_on"} <= set(row)
+                assert not {"run_hours_utc", "mix", "auto_refill", "last_slot_at"} & set(row)
+                assert row["rotation"] == OLD_WEEK  # shares can't be turned back into weekdays
+            # One of the creator's times is kept, and the day of the last slot.
+            assert old[many.id]["run_hour_utc"] in (3, 11, 17)
+            assert old[many.id]["last_run_on"] == date(2026, 12, 2)
+            assert (old[late.id]["run_hour_utc"], old[late.id]["last_run_on"]) == (23, date(2026, 12, 1))
+            assert (old[untouched.id]["run_hour_utc"], old[untouched.id]["last_run_on"]) == (17, None)
+            kept = (old[many.id]["enabled"], old[many.id]["mode"], old[many.id]["tone"])
+            assert kept == (True, "auto", TONES[-1])
+            assert database.value("SELECT count(*) FROM autopilot_topics") == 2
+            with pytest.raises(IntegrityError):
+                database.run("UPDATE autopilot_settings SET run_hour_utc = 24 WHERE user_id = :u", u=many.id)
+
+            # The rows as the one-Reel-a-day design wrote them.
+            as_it_was(many.id, 5, dict.fromkeys("0123456", "f1"), "2026-12-01")
+            as_it_was(late.id, 0, OLD_WEEK, "2026-12-01")
+            as_it_was(untouched.id, 17, {}, None)  # a row made by the table's own defaults
+            database.run(
+                "INSERT INTO autopilot_settings (user_id, run_hour_utc, rotation, last_run_on) "
+                "VALUES (:u, 23, CAST(:r AS jsonb), '2026-11-30')",
+                u=never_opened.id,
+                r=json.dumps({"0": "football", "1": "football", "2": "f1"}),
+            )
+        finally:
+            db.session.rollback()
+            upgrade()
+            db.session.rollback()
+    assert database.value("SELECT version_num FROM alembic_version") == "0004"
+
+    def settings_of(who) -> dict:
+        found = state(who.browser)["settings"]
+        assert set(found) == SETTINGS_FIELDS
+        return found
+
+    found = settings_of(many)
+    assert found["runHoursUtc"] == [5] and found["mix"] == {"football": 0, "f1": 100, "cricket": 0}
+    assert last_slot(many.browser) == slot(5)  # the day's Reel at the creator's hour
+    assert (found["enabled"], found["mode"], found["tone"]) == (True, "auto", TONES[-1])
+    found = settings_of(late)
+    assert found["runHoursUtc"] == [0] and found["mix"] == {"football": 75, "f1": 10, "cricket": 15}
+    assert last_slot(late.browser) == slot(0)
+    found = settings_of(untouched)
+    assert found["runHoursUtc"] == [17] and found["mix"] == {"football": 75, "f1": 10, "cricket": 15}
+    assert found["lastSlotAt"] is None and found["enabled"] is False
+    found = settings_of(never_opened)
+    assert found["runHoursUtc"] == [23] and found["mix"] == {"football": 67, "f1": 33, "cricket": 0}
+    assert last_slot(never_opened.browser) == datetime(2026, 11, 30, 23, tzinfo=UTC)
+    # The automatic refill is new: on for everyone, as for a new creator.
+    assert all(settings_of(who)["autoRefill"] is True for who in (many, late, untouched, never_opened))
+
+    # The queue and the run are as they were, and the autopilot carries on from where it was:
+    # the Reel of 1 December isn't made again, the next day's is.
+    found = state(many.browser)
+    assert subjects(found["queue"]) == ["Ayrton Senna"] and subjects(found["runs"]) == ["Pelé"]
+    end_the_run(database)
+    assert start_due(app, at(20)) == 0
+    assert start_due(app, at(5, day=2)) == 1
+    assert subjects(state(many.browser)["runs"]) == ["Ayrton Senna", "Pelé"]
+    assert last_slot(many.browser) == slot(5, day=2)
+    # The new table refuses what the old one did.
+    with pytest.raises(IntegrityError):
+        database.run("UPDATE autopilot_settings SET run_hours_utc = '{24}' WHERE user_id = :u", u=many.id)

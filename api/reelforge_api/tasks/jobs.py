@@ -25,7 +25,8 @@ def fail_stuck_jobs() -> int:
 
 @shared_task(name="autopilot.start", ignore_result=True)
 def autopilot_start() -> int:
-    """Hourly: today's Reel is started for every creator whose hour has come (AUTOPILOT.md)."""
+    """Hourly: low queues are refilled, and a Reel is started for every creator who has a daily
+    time that has come (AUTOPILOT.md)."""
     return autopilot.start_due()
 
 

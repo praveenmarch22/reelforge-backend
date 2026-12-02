@@ -17,12 +17,10 @@ from ..models import AutopilotTopic, YoutubeAccount
 from ..project_schemas import _line
 from ..schemas import Body, read_body
 from ..script_rules import TONES
-from .projects import start_llm_job
 
 bp = Blueprint("autopilot", __name__, url_prefix="/autopilot")
 
 Category = Literal["football", "f1", "cricket"]
-SUGGEST = 14
 
 
 def _state() -> dict:
@@ -56,11 +54,16 @@ def get_autopilot():
     return jsonify(_state())
 
 
+Hour = Annotated[int, Field(strict=True, ge=0, le=23)]
+Share = Annotated[int, Field(strict=True, ge=0, le=100)]
+
+
 class SettingsBody(Body):
     enabled: bool | None = None
     mode: Literal["approve", "auto"] | None = None
-    run_hour_utc: Annotated[int, Field(ge=0, le=23)] | None = None
-    rotation: dict[Literal["0", "1", "2", "3", "4", "5", "6"], Category] | None = None
+    run_hours_utc: Annotated[list[Hour], Field(min_length=1, max_length=autopilot.HOURS_MAX)] | None = None
+    mix: dict[Category, Share] | None = None
+    auto_refill: bool | None = None
     tone: Literal[TONES] | None = None  # type: ignore[valid-type]
     target_seconds: Literal[15, 30, 60, 90] | None = None
     visibility: Literal["private", "unlisted", "public"] | None = None
@@ -79,12 +82,33 @@ def update_autopilot():
             raise ApiError(
                 409, "not_connected", "Connect your YouTube channel before turning the autopilot on."
             )
-    for field in ("enabled", "mode", "run_hour_utc", "tone", "target_seconds", "visibility"):
+    if body.run_hours_utc is not None and len(set(body.run_hours_utc)) != len(body.run_hours_utc):
+        raise ApiError(
+            400,
+            "validation_error",
+            "Each daily time can be used once.",
+            {"fields": {"runHoursUtc": "Choose different times."}},
+        )
+    if body.mix is not None and (set(body.mix) != set(autopilot.CATEGORIES) or sum(body.mix.values()) != 100):
+        raise ApiError(
+            400,
+            "validation_error",
+            "The sport mix must add up to 100.",
+            {"fields": {"mix": "Give football, f1 and cricket a share each, adding up to 100."}},
+        )
+    for field in ("enabled", "mode", "auto_refill", "tone", "target_seconds", "visibility"):
         value = getattr(body, field)
         if value is not None:
             setattr(settings, field, value)
-    if body.rotation is not None:
-        settings.rotation = {**autopilot.DEFAULT_ROTATION, **(settings.rotation or {}), **body.rotation}
+    if body.run_hours_utc is not None and sorted(body.run_hours_utc) != sorted(settings.run_hours_utc):
+        settings.run_hours_utc = sorted(body.run_hours_utc)
+        # A time added or moved to an hour that has already passed today doesn't run today: the
+        # schedule starts at the next time still to come (AP-12, QAS-002).
+        passed = autopilot.slot_for(settings.run_hours_utc, autopilot.utc_now())
+        if passed is not None and (settings.last_slot_at is None or settings.last_slot_at < passed):
+            settings.last_slot_at = passed
+    if body.mix is not None:
+        settings.mix = dict(body.mix)
     db.session.commit()
     return jsonify(_state())
 
@@ -92,22 +116,8 @@ def update_autopilot():
 @bp.post("/topics/suggest")
 @require_user(verified=True)
 def suggest_topics():
-    """L3. The language model proposes two weeks of topics in the rotation (a job, free)."""
-    user = current_user()
-    settings = autopilot.settings_for(user.id)
-    mix: dict[str, int] = {}
-    for day in range(SUGGEST):
-        category = (settings.rotation or autopilot.DEFAULT_ROTATION).get(str(day % 7), "football")
-        mix[category] = mix.get(category, 0) + 1
-    known = db.session.execute(
-        select(AutopilotTopic.subject, AutopilotTopic.angle)
-        .where(AutopilotTopic.user_id == user.id)
-        .order_by(AutopilotTopic.created_at.desc())
-        .limit(60)
-    ).all()
-    job = start_llm_job(
-        "autopilot_topics", input={"mix": mix, "avoid": [f"{k.subject}: {k.angle}" for k in known]}
-    )
+    """L3. The language model proposes a week of topics in the creator's mix (a job, free)."""
+    job = autopilot.suggest(current_user())
     db.session.commit()
     answer = jsonify(job=jobs.job_json(job, False))
     jobs.dispatch([job])

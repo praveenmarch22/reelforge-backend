@@ -454,7 +454,7 @@ class AutopilotTopics:
     def apply(job: Job, topics: list[dict]) -> dict:
         from . import autopilot
 
-        added = autopilot.add_topics(job.user_id, topics)
+        added = autopilot.add_topics(job.user_id, topics, new_only=True)
         return {"added": len(added)}
 
     @staticmethod

@@ -1,8 +1,9 @@
-"""The daily autopilot (docs/AUTOPILOT.md): one Reel a day from a topic queue, made and
+"""The daily autopilot (docs/AUTOPILOT.md): up to four Reels a day from a topic queue, made and
 published without the creator starting each step.
 
-Two scheduled tasks drive it. `start_due` creates today's project for each creator whose hour
-has come; `advance_all` moves every running topic one step by looking at its project's status.
+Two scheduled tasks drive it. `start_due` creates a project for each creator who has a daily
+time that has come; `advance_all` moves every running topic one step by looking at its
+project's status.
 Each step calls the same functions the screens call, as the creator, so every rule (credits,
 locks, limits) applies unchanged.
 """
@@ -16,13 +17,14 @@ from datetime import UTC, datetime, timedelta
 
 from flask import g
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from . import jobs, projects, publishing, reel, renders
 from .errors import ApiError
 from .extensions import db
 from .models import AutopilotSettings, AutopilotTopic, Job, Post, Project, Render, User
+from .schemas import _iso
 from .script_rules import DEFAULT_SETTINGS
 from .sessions import now
 
@@ -30,14 +32,23 @@ log = logging.getLogger(__name__)
 
 CATEGORIES = ("football", "f1", "cricket")
 CATEGORY_NAMES = {"football": "football", "f1": "Formula 1", "cricket": "cricket"}
-# Monday = "0", in UTC. Football and F1 carry the week; cricket has one day (a global audience).
-DEFAULT_ROTATION = {
-    "0": "football", "1": "f1", "2": "football", "3": "cricket", "4": "football", "5": "f1", "6": "football",
-}  # fmt: skip
+# Each sport's share of the Reels, adding up to 100 (the product owner's choice, 2026-12-02).
+DEFAULT_MIX = {"football": 75, "cricket": 15, "f1": 10}
+DEFAULT_HOURS = [17]  # UTC: US midday, European evening
+HOURS_MAX = 4
+# The mix is kept over the creator's last runs, so it holds whatever the order of the queue.
+MIX_WINDOW = 20
+# Automatic refill: below this many days of queued topics, at most once in this long (shorter
+# than the gap between two usual daily times, so the next time can always ask again: QAS-003).
+REFILL_BELOW_DAYS = 2
+REFILL_EVERY = timedelta(hours=5)
+# How many past topics the suggestions are told not to repeat (QAS-004).
+AVOID_MAX = 200
+SUGGEST_MIN, SUGGEST_MAX = 14, 28
 ACTIVE = ("running", "publishing")
 QUEUE_MAX = 60
 RUNS_SHOWN = 30
-# A run that hasn't finished by then is failed, so it can never block the days after it (QAP-003).
+# A run that hasn't finished by then is failed, so it can never block the slots after it (QAP-003).
 RUN_LIMIT = timedelta(hours=4)
 
 # Given to the script model as rules of its own, outside the creator's quoted text (QAP-001).
@@ -49,6 +60,11 @@ SCRIPT_RULES = (
 )
 # Put in front of every AI image prompt of an autopilot Reel (QAP-001).
 IMAGE_RULE = "no recognisable real person, no face, figures only from behind or in silhouette"
+
+
+def utc_now() -> datetime:
+    """The time the schedule goes by (one place, so tests can set it)."""
+    return datetime.now(UTC)
 
 
 def is_autopilot(project_id) -> bool:
@@ -84,7 +100,7 @@ def settings_for(user_id, *, lock: bool = False) -> AutopilotSettings:
     arrive together: QAP-010)."""
     db.session.execute(
         insert(AutopilotSettings.__table__)
-        .values(user_id=user_id, rotation=dict(DEFAULT_ROTATION))
+        .values(user_id=user_id)
         .on_conflict_do_nothing(index_elements=["user_id"])
     )
     query = select(AutopilotSettings).where(AutopilotSettings.user_id == user_id)
@@ -117,13 +133,44 @@ def _wait_for_creator(topic_id, message: str | None) -> None:
         db.session.commit()
 
 
-# ---------------------------------------------------------------- starting the day's Reel
+# ---------------------------------------------------------------- starting a slot's Reel
 
 
-def next_topic(user_id, today: datetime) -> AutopilotTopic | None:
-    """The first queued topic in today's category (UTC weekday), else the first queued one."""
+def mix_of(settings: AutopilotSettings) -> dict[str, int]:
+    """The creator's shares for every sport (0 for one left out)."""
+    mix = settings.mix or DEFAULT_MIX
+    return {c: int(mix.get(c, 0)) for c in CATEGORIES}
+
+
+def split_by_mix(mix: dict[str, int], count: int) -> dict[str, int]:
+    """`count` topics shared out by the mix, in whole topics (largest remainders first).
+    A sport with no share gets none."""
+    total = sum(mix.values())
+    if total <= 0:
+        mix, total = DEFAULT_MIX, sum(DEFAULT_MIX.values())
+    exact = {c: count * mix.get(c, 0) / total for c in CATEGORIES}
+    out = {c: int(exact[c]) for c in CATEGORIES}
+    by_remainder = sorted(CATEGORIES, key=lambda c: (exact[c] - out[c], mix.get(c, 0)), reverse=True)
+    for c in by_remainder[: count - sum(out.values())]:
+        out[c] += 1
+    return {c: n for c, n in out.items() if n > 0}
+
+
+def slot_for(hours: list[int], at: datetime) -> datetime | None:
+    """The latest of the creator's daily times that has come today (UTC), or None before the
+    first one. Missed slots aren't made up: only the latest counts (AP-6)."""
+    due = [h for h in hours or DEFAULT_HOURS if h <= at.hour]
+    if not due:
+        return None
+    return at.replace(hour=max(due), minute=0, second=0, microsecond=0)
+
+
+def next_topic(user_id, *, only_in_mix: bool = False) -> AutopilotTopic | None:
+    """The first queued topic of the sport that is furthest below its share of the creator's
+    last runs. If no sport in the mix has a queued topic: nothing for a scheduled run
+    (`only_in_mix`: a sport at 0 is never made by itself, QAS-005), and the first queued topic
+    of any sport for a run started by hand."""
     settings = settings_for(user_id)
-    wanted = (settings.rotation or {}).get(str(today.weekday()))
     queued = list(
         db.session.execute(
             select(AutopilotTopic)
@@ -131,33 +178,52 @@ def next_topic(user_id, today: datetime) -> AutopilotTopic | None:
             .order_by(AutopilotTopic.position, AutopilotTopic.created_at)
         ).scalars()
     )
-    return next((t for t in queued if t.category == wanted), queued[0] if queued else None)
+    if not queued:
+        return None
+    mix = mix_of(settings)
+    total = sum(mix.values())
+    available = {t.category for t in queued}
+    wanted = [c for c in CATEGORIES if mix[c] > 0 and c in available]
+    if not wanted or total <= 0:
+        return None if only_in_mix else queued[0]
+    recent = list(
+        db.session.execute(
+            select(AutopilotTopic.category)
+            .where(AutopilotTopic.user_id == user_id, AutopilotTopic.status != "queued")
+            .order_by(AutopilotTopic.run_on.desc().nulls_last(), AutopilotTopic.updated_at.desc())
+            .limit(MIX_WINDOW)
+        ).scalars()
+    )
+    # How many of the next (len + 1) runs each sport should have had, less what it has had.
+    behind = {c: mix[c] / total * (len(recent) + 1) - recent.count(c) for c in wanted}
+    sport = max(wanted, key=lambda c: (round(behind[c], 6), mix[c]))
+    return next(t for t in queued if t.category == sport)
 
 
 def start_next(
-    user: User, *, today: datetime | None = None, scheduled: bool = False
+    user: User, *, today: datetime | None = None, slot: datetime | None = None
 ) -> AutopilotTopic | None:
     """Creates the project for the creator's next topic and starts its script. One at a time.
     Returns the topic (`running`, or `failed` with its reason), or None when a run is under way
-    or the queue is empty (AP-1). `scheduled`: the daily run, which counts as the day's run
-    whatever happens, so a failure isn't repeated every hour; a run started by hand doesn't
-    (QAP-011)."""
-    today = today or datetime.now(UTC)
+    or the queue is empty (AP-1). `slot`: the scheduled time this run is for. The slot counts as
+    handled whatever happens, so a failure isn't repeated every hour; a run started by hand has
+    no slot and doesn't count as one (QAP-011)."""
+    today = today or utc_now()
     g.user = user
     # The settings row stays locked until the project exists, so two starts at the same moment
     # can't take the same topic (BUG-092). Nothing is saved before that either: a fault here
-    # leaves the day open for the next hourly check (BUG-093).
+    # leaves the slot open for the next hourly check (BUG-093).
     settings = settings_for(user.id, lock=True)
-    if scheduled and settings.last_run_on is not None and settings.last_run_on >= today.date():
+    if slot is not None and settings.last_slot_at is not None and settings.last_slot_at >= slot:
         db.session.rollback()  # another worker started it meanwhile
         return None
     busy = db.session.execute(
         select(AutopilotTopic.id).where(AutopilotTopic.user_id == user.id, AutopilotTopic.status == "running")
     ).first()
-    topic = None if busy else next_topic(user.id, today)
+    topic = None if busy else next_topic(user.id, only_in_mix=slot is not None)
     if topic is None:
-        if scheduled and not busy:
-            settings.last_run_on = today.date()  # an empty queue: the day is skipped (AP-1)
+        if slot is not None and not busy:
+            settings.last_slot_at = slot  # an empty queue: the slot is skipped (AP-1)
         db.session.commit()
         return None
     topic_id = topic.id
@@ -184,41 +250,119 @@ def start_next(
             input=script_input(project, first=True, previousStatus="draft", rules=list(SCRIPT_RULES)),
         )
         topic.status, topic.project_id, topic.run_on, topic.error = "running", project.id, today.date(), None
-        if scheduled:
-            settings.last_run_on = today.date()
+        if slot is not None:
+            settings.last_slot_at = slot
         db.session.commit()
         jobs.dispatch([job])
     except ApiError as e:
         _fail(topic_id, e.message)
-        if scheduled:
-            # A refusal (no credits, say) counts as the day's run, so it isn't repeated hourly.
-            settings_for(user.id, lock=True).last_run_on = today.date()
+        if slot is not None:
+            # A refusal (no credits, say) counts as the slot's run, so it isn't repeated hourly.
+            settings_for(user.id, lock=True).last_slot_at = slot
             db.session.commit()
     return db.session.get(AutopilotTopic, topic_id)
 
 
 def start_due(at: datetime | None = None) -> int:
-    """Hourly: starts today's Reel for every creator whose hour has come (AP-6: or passed)."""
-    at = at or datetime.now(UTC)
-    due = db.session.execute(
-        select(AutopilotSettings.user_id).where(
-            AutopilotSettings.enabled.is_(True),
-            AutopilotSettings.run_hour_utc <= at.hour,
-            (AutopilotSettings.last_run_on.is_(None)) | (AutopilotSettings.last_run_on < at.date()),
-        )
-    ).scalars()
+    """Hourly: refills every creator's queue if it is running low, then, for every creator with
+    a daily time that has come and isn't handled yet, starts that slot's Reel (AP-6)."""
+    at = at or utc_now()
+    rows = db.session.execute(
+        select(
+            AutopilotSettings.user_id, AutopilotSettings.run_hours_utc, AutopilotSettings.last_slot_at
+        ).where(AutopilotSettings.enabled.is_(True))
+    ).all()
+    db.session.commit()
     started = 0
-    for user_id in list(due):
+    for user_id, hours, last_slot_at in rows:
         user = db.session.get(User, user_id)
         if user is None or user.deleted_at is not None or user.disabled_at is not None:
             continue
+        slot = slot_for(hours, at)
+        if slot is not None and (last_slot_at is None or last_slot_at < slot):
+            try:
+                topic = start_next(user, today=at, slot=slot)
+                started += 1 if topic is not None and topic.status == "running" else 0
+            except Exception:  # noqa: BLE001 - one creator's trouble never stops the others
+                db.session.rollback()
+                log.exception("autopilot could not start", extra={"user_id": str(user_id)})
+        # Every hour, due or not, and after the start so the topic just taken isn't counted:
+        # a refill that failed is asked for again well before the next time (QAS-003).
         try:
-            topic = start_next(user, today=at, scheduled=True)
-            started += 1 if topic is not None and topic.status == "running" else 0
-        except Exception:  # noqa: BLE001 - one creator's trouble never stops the others
+            refill_if_low(user)
+        except Exception:  # noqa: BLE001 - a refill that can't start never stops a run
             db.session.rollback()
-            log.exception("autopilot could not start", extra={"user_id": str(user_id)})
+            log.exception("autopilot could not refill", extra={"user_id": str(user_id)})
     return started
+
+
+# ---------------------------------------------------------------- suggestions and the refill
+
+
+def suggest(user: User) -> Job:
+    """Starts the job that proposes a week of topics in the creator's mix: 7 for each daily
+    time, within SUGGEST_MIN and SUGGEST_MAX (L3). Caller commits, then dispatches."""
+    from .routes.projects import start_llm_job
+
+    g.user = user
+    settings = settings_for(user.id)
+    count = min(SUGGEST_MAX, max(SUGGEST_MIN, 7 * len(settings.run_hours_utc or DEFAULT_HOURS)))
+    known = db.session.execute(
+        select(AutopilotTopic.subject, AutopilotTopic.angle)
+        .where(AutopilotTopic.user_id == user.id)
+        .order_by(AutopilotTopic.created_at.desc())
+        .limit(AVOID_MAX)
+    ).all()
+    return start_llm_job(
+        "autopilot_topics",
+        input={
+            "mix": split_by_mix(mix_of(settings), count),
+            "avoid": [f"{k.subject}: {k.angle}" for k in known],
+        },
+    )
+
+
+def refill_if_low(user: User) -> bool:
+    """Asks for suggestions when fewer than REFILL_BELOW_DAYS days of topics in the creator's
+    mix are queued, at most once every REFILL_EVERY (a request that failed doesn't count, so it
+    is asked again at the next hourly check). True when a job was started."""
+    # Locked, so two checks at the same moment ask once (BUG-097).
+    settings = settings_for(user.id, lock=True)
+    if not settings.enabled or not settings.auto_refill:
+        db.session.commit()
+        return False
+    in_mix = [c for c, share in mix_of(settings).items() if share > 0] or list(CATEGORIES)
+    queued = db.session.execute(
+        select(func.count())
+        .select_from(AutopilotTopic)
+        .where(
+            AutopilotTopic.user_id == user.id,
+            AutopilotTopic.status == "queued",
+            AutopilotTopic.category.in_(in_mix),
+        )
+    ).scalar_one()
+    recent = db.session.execute(
+        select(Job.id)
+        .where(
+            Job.user_id == user.id,
+            Job.type == "autopilot_topics",
+            Job.state.in_(("queued", "running", "succeeded")),
+            Job.queued_at > now() - REFILL_EVERY,
+        )
+        .limit(1)
+    ).first()
+    if queued >= REFILL_BELOW_DAYS * len(settings.run_hours_utc or DEFAULT_HOURS) or recent is not None:
+        db.session.commit()
+        return False
+    try:
+        job = suggest(user)
+        db.session.commit()
+    except ApiError as e:
+        db.session.rollback()
+        log.info("autopilot refill refused", extra={"user_id": str(user.id), "reason": e.code})
+        return False
+    jobs.dispatch([job])
+    return True
 
 
 # ---------------------------------------------------------------- moving a run forward
@@ -410,14 +554,23 @@ def advance_all() -> int:
 # ---------------------------------------------------------------- the queue
 
 
-def add_topics(user_id, items: list[dict]) -> list[AutopilotTopic]:
-    """Appends topics to the creator's queue (up to QUEUE_MAX queued ones). Caller commits."""
+def add_topics(user_id, items: list[dict], *, new_only: bool = False) -> list[AutopilotTopic]:
+    """Appends topics to the creator's queue (up to QUEUE_MAX queued ones). Caller commits.
+    `new_only` (suggestions): a story that has already run is left out too, so a refill can't
+    publish it a second time (QAS-004); the creator may still add one again by hand."""
     queued = db.session.execute(
         select(AutopilotTopic.position, AutopilotTopic.subject, AutopilotTopic.angle).where(
             AutopilotTopic.user_id == user_id, AutopilotTopic.status == "queued"
         )
     ).all()
     known = {(q.subject.lower(), q.angle.lower()) for q in queued}
+    if new_only:
+        ran = db.session.execute(
+            select(AutopilotTopic.subject, AutopilotTopic.angle).where(
+                AutopilotTopic.user_id == user_id, AutopilotTopic.status != "queued"
+            )
+        ).all()
+        known |= {(r.subject.lower(), r.angle.lower()) for r in ran}
     position = max([q.position for q in queued], default=0)
     added = []
     for item in items:
@@ -477,10 +630,11 @@ def settings_json(settings: AutopilotSettings) -> dict:
     return {
         "enabled": settings.enabled,
         "mode": settings.mode,
-        "runHourUtc": settings.run_hour_utc,
-        "rotation": {str(d): (settings.rotation or {}).get(str(d)) for d in range(7)},
+        "runHoursUtc": sorted(settings.run_hours_utc or DEFAULT_HOURS),
+        "mix": mix_of(settings),
+        "autoRefill": settings.auto_refill,
         "tone": settings.tone,
         "targetSeconds": settings.target_seconds,
         "visibility": settings.visibility,
-        "lastRunOn": settings.last_run_on.isoformat() if settings.last_run_on else None,
+        "lastSlotAt": _iso(settings.last_slot_at),
     }

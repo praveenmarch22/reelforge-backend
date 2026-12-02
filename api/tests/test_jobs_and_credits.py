@@ -442,7 +442,10 @@ def test_the_monthly_reset_grants_the_allowance_and_unused_credits_do_not_carry_
 
     account = database.one("SELECT balance, resets_at FROM credit_accounts WHERE user_id = :u", u=me.id)
     assert account["balance"] == 100
-    assert account["resets_at"] == datetime(2026, 12, 1, tzinfo=UTC), "a month after the old date"
+    # The start of the month after the later of the old date and today (the old date is long past).
+    today = datetime.now(UTC)
+    expected = datetime(today.year + today.month // 12, today.month % 12 + 1, 1, tzinfo=UTC)
+    assert account["resets_at"] == max(datetime(2026, 12, 1, tzinfo=UTC), expected)
     assert balance(later.browser) == 100
     assert_ledger_matches_balance(database, me.id)
     kinds = [

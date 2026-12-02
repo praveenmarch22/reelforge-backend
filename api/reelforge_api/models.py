@@ -345,12 +345,15 @@ class AutopilotSettings(db.Model):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     enabled: Mapped[bool] = mapped_column(server_default=text("false"))
     mode: Mapped[str] = mapped_column(Text, server_default="approve")
-    run_hour_utc: Mapped[int] = mapped_column(SmallInteger, server_default=text("17"))
-    rotation: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    run_hours_utc: Mapped[list[int]] = mapped_column(ARRAY(SmallInteger), server_default=text("'{17}'"))
+    mix: Mapped[dict] = mapped_column(
+        JSONB, server_default=text("""'{"football": 75, "cricket": 15, "f1": 10}'::jsonb""")
+    )
+    auto_refill: Mapped[bool] = mapped_column(server_default=text("true"))
     tone: Mapped[str] = mapped_column(Text, server_default="storytelling")
     target_seconds: Mapped[int] = mapped_column(SmallInteger, server_default=text("30"))
     visibility: Mapped[str] = mapped_column(Text, server_default="public")
-    last_run_on: Mapped[date | None] = mapped_column(Date)
+    last_slot_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
 
 
 class AutopilotTopic(db.Model):

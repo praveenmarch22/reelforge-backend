@@ -13,6 +13,7 @@ import math
 
 from .generation import voice_input_hash
 from .models import Asset, MusicTrack, Project
+from .quiz import layout_for
 from .script_rules import DEFAULT_SETTINGS, MAX_SECONDS, estimated_seconds
 from .storage import get_storage
 
@@ -55,8 +56,13 @@ def build(
 ) -> dict:
     settings = {**DEFAULT_SETTINGS, **(project.settings or {})}
     scenes, frame = [], 0
-    for index, scene in enumerate(sorted(project.scenes, key=lambda s: s.position)):
-        frames = math.ceil(scene_length(scene) * FPS)
+    ordered = sorted(project.scenes, key=lambda s: s.position)
+    # A quiz Reel: each scene's part of the quiz card; a question waits for its countdown.
+    quiz = layout_for(project, [str(s.id) for s in ordered])
+    for index, scene in enumerate(ordered):
+        part = quiz[index] if quiz else None
+        hold = part.get("countdownSeconds", 0) if part else 0
+        frames = math.ceil((scene_length(scene) + hold) * FPS)
         visual = scene.visual_asset
         is_video = visual is not None and (
             visual.kind == "video_clip" or visual.content_type.startswith("video/")
@@ -83,6 +89,7 @@ def build(
                 },
                 "words": scene.words if voice is not None else [],
                 "ready": scene.voice_status == "ready" and scene.visual_status == "ready",
+                **({"quiz": part} if part else {}),
             }
         )
         frame += frames

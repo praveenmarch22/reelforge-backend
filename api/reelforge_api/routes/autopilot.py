@@ -23,10 +23,14 @@ bp = Blueprint("autopilot", __name__, url_prefix="/autopilot")
 Category = Literal["football", "f1", "cricket"]
 
 
+def _account(user_id):
+    return db.session.query(YoutubeAccount).filter_by(user_id=user_id).one_or_none()
+
+
 def _state() -> dict:
     user = current_user()
     settings = autopilot.settings_for(user.id)
-    mine = select(AutopilotTopic).where(AutopilotTopic.user_id == user.id)
+    mine = select(AutopilotTopic).where(AutopilotTopic.user_id == user.id, AutopilotTopic.kind == "legends")
     queue = db.session.execute(
         mine.where(AutopilotTopic.status == "queued").order_by(
             AutopilotTopic.position, AutopilotTopic.created_at
@@ -39,7 +43,7 @@ def _state() -> dict:
         .limit(autopilot.RUNS_SHOWN)
     ).scalars()
     state = {
-        "settings": autopilot.settings_json(settings),
+        "settings": autopilot.settings_json(settings, _account(user.id)),
         "queue": [autopilot.topic_json(t) for t in queue],
         "runs": [autopilot.topic_json(t) for t in runs],
     }
@@ -67,29 +71,33 @@ class SettingsBody(Body):
     tone: Literal[TONES] | None = None  # type: ignore[valid-type]
     target_seconds: Literal[15, 30, 60, 90] | None = None
     visibility: Literal["private", "unlisted", "public"] | None = None
+    playlist_title: Annotated[str, _line(60)] | None = None
 
 
-@bp.patch("")
-@require_user(verified=True)
-def update_autopilot():
-    """L2. Turning it on needs a connected YouTube channel."""
-    body = read_body(SettingsBody)
+def _update(kind: str, body: Body) -> None:
+    """L2 and L10: the same rules for both kinds (a field the body hasn't got is left alone).
+    Caller commits."""
+
+    def sent(field: str):
+        return getattr(body, field, None)
+
     user = current_user()
-    settings = autopilot.settings_for(user.id, lock=True)
-    if body.enabled:
-        account = db.session.query(YoutubeAccount).filter_by(user_id=user.id).one_or_none()
+    settings = autopilot.settings_for(user.id, kind, lock=True)
+    if sent("enabled"):
+        account = _account(user.id)
         if account is None or account.status != "connected":
             raise ApiError(
                 409, "not_connected", "Connect your YouTube channel before turning the autopilot on."
             )
-    if body.run_hours_utc is not None and len(set(body.run_hours_utc)) != len(body.run_hours_utc):
+    hours, mix = sent("run_hours_utc"), sent("mix")
+    if hours is not None and len(set(hours)) != len(hours):
         raise ApiError(
             400,
             "validation_error",
             "Each daily time can be used once.",
             {"fields": {"runHoursUtc": "Choose different times."}},
         )
-    if body.mix is not None and (set(body.mix) != set(autopilot.CATEGORIES) or sum(body.mix.values()) != 100):
+    if mix is not None and (set(mix) != set(autopilot.CATEGORIES) or sum(mix.values()) != 100):
         raise ApiError(
             400,
             "validation_error",
@@ -97,18 +105,29 @@ def update_autopilot():
             {"fields": {"mix": "Give football, f1 and cricket a share each, adding up to 100."}},
         )
     for field in ("enabled", "mode", "auto_refill", "tone", "target_seconds", "visibility"):
-        value = getattr(body, field)
+        value = sent(field)
         if value is not None:
             setattr(settings, field, value)
-    if body.run_hours_utc is not None and sorted(body.run_hours_utc) != sorted(settings.run_hours_utc):
-        settings.run_hours_utc = sorted(body.run_hours_utc)
+    title = sent("playlist_title")
+    if title is not None and title.strip() != settings.playlist_title:
+        settings.playlist_title = title.strip()
+        settings.playlist_id = None  # a new name is a new playlist, made at the next publish
+    if hours is not None and sorted(hours) != sorted(settings.run_hours_utc):
+        settings.run_hours_utc = sorted(hours)
         # A time added or moved to an hour that has already passed today doesn't run today: the
         # schedule starts at the next time still to come (AP-12, QAS-002).
         passed = autopilot.slot_for(settings.run_hours_utc, autopilot.utc_now())
         if passed is not None and (settings.last_slot_at is None or settings.last_slot_at < passed):
             settings.last_slot_at = passed
-    if body.mix is not None:
-        settings.mix = dict(body.mix)
+    if mix is not None:
+        settings.mix = dict(mix)
+
+
+@bp.patch("")
+@require_user(verified=True)
+def update_autopilot():
+    """L2. Turning it on needs a connected YouTube channel."""
+    _update("legends", read_body(SettingsBody))
     db.session.commit()
     return jsonify(_state())
 
@@ -183,6 +202,7 @@ def approve(topic_id: str):
     if project.status == "posted":
         topic.status, topic.error = "published", None  # published by hand meanwhile
         db.session.commit()
+        autopilot.add_to_playlist(topic.id)  # QAQ-009
         return jsonify(_state()), 200
     try:
         autopilot.publish(topic, project)
@@ -231,3 +251,60 @@ def run_now():
     if topic.status == "failed":
         raise ApiError(409, "not_started", topic.error or "It couldn't start.")
     return jsonify(_state()), 202
+
+
+# ---------------------------------------------------------------- the quiz autopilot (L9 to L11)
+
+
+def _quiz_state() -> dict:
+    user = current_user()
+    settings = autopilot.settings_for(user.id, "quiz")
+    runs = db.session.execute(
+        select(AutopilotTopic)
+        .where(AutopilotTopic.user_id == user.id, AutopilotTopic.kind == "quiz")
+        .order_by(AutopilotTopic.run_on.desc().nulls_last(), AutopilotTopic.updated_at.desc())
+        .limit(autopilot.RUNS_SHOWN)
+    ).scalars()
+    state = {
+        "settings": autopilot.settings_json(settings, _account(user.id)),
+        "runs": [autopilot.topic_json(t) for t in runs],
+    }
+    db.session.commit()  # the settings row is created on first use
+    return state
+
+
+class QuizSettingsBody(Body):
+    enabled: bool | None = None
+    mode: Literal["approve", "auto"] | None = None
+    run_hours_utc: Annotated[list[Hour], Field(min_length=1, max_length=autopilot.HOURS_MAX)] | None = None
+    mix: dict[Category, Share] | None = None
+    visibility: Literal["private", "unlisted", "public"] | None = None
+    playlist_title: Annotated[str, _line(60)] | None = None
+
+
+@bp.get("/quiz")
+@require_user()
+def get_quiz():
+    """L9. The quiz settings and recent runs."""
+    return jsonify(_quiz_state())
+
+
+@bp.patch("/quiz")
+@require_user(verified=True)
+def update_quiz():
+    """L10. The same rules as L2."""
+    _update("quiz", read_body(QuizSettingsBody))
+    db.session.commit()
+    return jsonify(_quiz_state())
+
+
+@bp.post("/quiz/run")
+@require_user(verified=True)
+def run_quiz():
+    """L11. Makes a quiz now. One at a time."""
+    topic = autopilot.start_quiz(current_user())
+    if topic is None:
+        raise ApiError(409, "not_started", "A quiz is already being made, or no sport has a share.")
+    if topic.status == "failed":
+        raise ApiError(409, "not_started", topic.error or "It couldn't start.")
+    return jsonify(_quiz_state()), 202

@@ -74,6 +74,7 @@ JOB_COSTS = {
     "hooks": COSTS["hooks"],
     "caption": 0,  # F4 (B6): the post's title, caption and hashtags
     "autopilot_topics": 0,  # L3: topics for the daily autopilot
+    "quiz": COSTS["script"],  # L11: three checked quiz questions (docs/AUTOPILOT_QUIZ.md)
 }
 
 

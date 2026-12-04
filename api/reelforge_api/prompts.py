@@ -175,3 +175,59 @@ makes people stop scrolling, and leads naturally into the rest of the video.
 
 Reply with JSON only, exactly this shape:
 {{"hooks": ["...", "...", "..."]}}"""
+
+
+def quiz_prompt(sport: str, count: int, avoid: list[str]) -> str:
+    return f"""You write quiz questions for a YouTube Shorts channel about {sport} legends, for a
+worldwide English-speaking audience. Write {count} multiple-choice questions.
+
+Rules:
+- Each question is about one fixed, widely documented fact that can never change: who scored in a
+  named final, who won an award in a named year, who set a record in a named year, a first.
+- Never ask about running totals ("how many goals has he scored"), the current season, transfers,
+  rumours, private life, or anything disputed. If you are not certain of the answer, don't ask it.
+- Name the year or the event in the question, so the answer stays true.
+- Avoid records that were equalled or shared ("set the record" when someone else holds it too).
+- Three options. Exactly one is right; the two wrong ones are real, plausible people or numbers
+  from the same era, so the question isn't too easy.
+- Mix the difficulty: one easy, one medium, one hard. Vary the eras and the countries.
+- Everything is read aloud in a 60-second Short, so keep it short: "question" at most 90
+  characters, each option at most 25 (a name or a number, no explanations), "fact" one short
+  sentence of at most 90 characters read after the answer. The fact adds something new; it doesn't
+  start with or repeat the answer's name.
+{_quoted("ALREADY ASKED (do not repeat)", "; ".join(avoid) or "none")}
+{_SAFETY}
+
+Reply with JSON only, exactly this shape ("answer" is the index of the right option, 0, 1 or 2):
+{{"questions": [{{"question": "...", "options": ["...", "...", "..."], "answer": 0, "fact": "..."}}]}}"""
+
+
+def quiz_check_prompt(questions: list[dict]) -> str:
+    listed = "\n".join(
+        f"{n}. {q['question']} Options: 0) {q['options'][0]}; 1) {q['options'][1]}; 2) {q['options'][2]}"
+        for n, q in enumerate(questions, start=1)
+    )
+    return f"""You check a sports quiz before it is published. Answer every question yourself, from what
+you know. Mark "sure": true only if you are certain and the fact is widely documented; if a question
+is ambiguous, has more than one right option, or none, give "sure": false.
+
+{_quoted("QUESTIONS", listed)}
+
+Reply with JSON only, one item per question in the same order:
+{{"answers": [{{"answer": 0, "sure": true}}]}}"""
+
+
+def quiz_fact_prompt(questions: list[dict]) -> str:
+    listed = "\n".join(
+        f"{n}. {q['question']} Answer: {q['options'][q['answer']]}. Fact read aloud: {q['fact'] or '(none)'}"
+        for n, q in enumerate(questions, start=1)
+    )
+    return f"""You fact-check a sports quiz before it is published. For each item, check the question, its
+answer and the fact sentence read aloud after it. "true": true only if all three are correct and
+widely documented. Give "true": false if anything is wrong, exaggerated or disputed: a wrong year,
+score or number, a record that was only equalled or is shared, a "first" that wasn't.
+
+{_quoted("ITEMS", listed)}
+
+Reply with JSON only, one item per question in the same order:
+{{"facts": [{{"true": true}}]}}"""

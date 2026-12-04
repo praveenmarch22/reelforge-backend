@@ -29,6 +29,7 @@ NOTES = {
     "ai_video": "AI video clip",
     "render": "Render",
     "transcribe": "Captions from audio",
+    "quiz": "Quiz questions",
 }
 
 

@@ -25,6 +25,24 @@ export type TimelineScene = {
   words: Word[]; // seconds from the start of this scene
   /** Whether the scene's voice and visual are both made (the editor marks the others). */
   ready?: boolean;
+  /** A quiz Reel's card for this scene (docs/AUTOPILOT_QUIZ.md); absent on ordinary scenes. */
+  quiz?: QuizPart;
+};
+
+export type QuizPart = {
+  kind: 'intro' | 'question' | 'answer' | 'outro';
+  title: string;
+  total: number;
+  number?: number;
+  question?: string;
+  options?: string[];
+  /** The index of the right option. */
+  answer?: number;
+  fact?: string;
+  /** The countdown drawn over the last seconds of a question scene (0 on the others). */
+  countdownSeconds?: number;
+  /** Intro: how long each countdown is. */
+  secondsEach?: number;
 };
 
 export type CaptionStyle = 'bold-pop' | 'clean' | 'neon';

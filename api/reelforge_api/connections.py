@@ -23,7 +23,7 @@ from sqlalchemy import select, update
 from . import crypto
 from .errors import ApiError
 from .extensions import db
-from .models import User, YoutubeAccount
+from .models import AutopilotSettings, User, YoutubeAccount
 from .providers.publish import PublishError, youtube
 from .sessions import now
 
@@ -156,6 +156,11 @@ def callback(platform: str, args, signed_in: str | None) -> str:
     if account is None:
         account = YoutubeAccount(user_id=user.id)
         db.session.add(account)
+    elif account.channel_id != channel.id:
+        # The autopilots' playlists belong to the old channel: new ones are made (QAQ-006).
+        db.session.execute(
+            update(AutopilotSettings).where(AutopilotSettings.user_id == user.id).values(playlist_id=None)
+        )
     account.channel_id, account.channel_title, account.picture_url = (
         channel.id,
         channel.title,

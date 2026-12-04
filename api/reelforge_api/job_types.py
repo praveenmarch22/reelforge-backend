@@ -11,6 +11,7 @@ Every type has three steps, called by jobs.run():
 
 from __future__ import annotations
 
+import random
 import re
 import unicodedata
 from collections.abc import Callable
@@ -68,11 +69,16 @@ class Unusable(ValueError):
     """The model's answer doesn't have the required shape."""
 
 
-def ask(kind: str, prompt: str, context: dict, check: Callable[[dict], Any]) -> tuple[Any, str]:
-    """Asks the language models in order. An unusable answer is asked again (S-1: up to two
-    more times), then the next model is tried. A refusal stops at once (S-4)."""
+def ask(
+    kind: str, prompt: str, context: dict, check: Callable[[dict], Any], *, reverse: bool = False
+) -> tuple[Any, str]:
+    """Asks the language models in order (`reverse`: the last first, for a second opinion). An
+    unusable answer is asked again (S-1: up to two more times), then the next model is tried. A
+    refusal stops at once (S-4)."""
     settings = current_app.extensions["settings"]
     providers = [PROVIDERS[name](settings) for name in enabled_llm_names()]
+    if reverse:
+        providers.reverse()
     if not providers:
         raise AllProvidersFailed(f"{kind}: no language model is switched on", none_available=True)
 
@@ -462,6 +468,177 @@ class AutopilotTopics:
         pass
 
 
+QUIZ_QUESTIONS = 3
+# A quiz is read aloud in about a minute (the render limit is 90 s): a question, option or fact
+# longer than this is dropped rather than cut short.
+QUESTION_MAX, OPTION_MAX, FACT_MAX = 120, 40, 130
+# All of one question's text together: about 20 seconds of voice with the words around it, so
+# three questions, their countdowns, the intro and the outro stay under 90 seconds.
+QUIZ_CHARS_MAX = 210
+QUIZ_ROUNDS = 2  # questions are asked for at most twice (Q-1)
+
+
+def check_quiz(answer: dict) -> list[dict]:
+    """Well-formed questions only: three different options, an answer among them, and short
+    enough to be read aloud in time."""
+    out = []
+    for item in answer["questions"]:
+        if not isinstance(item, dict):
+            continue
+        question = clean(item.get("question"), QUESTION_MAX + 1)
+        fact = clean(item.get("fact"), FACT_MAX + 1)
+        options = item.get("options")
+        choice = item.get("answer")
+        if not question or len(question) > QUESTION_MAX or len(fact) > FACT_MAX:
+            continue
+        if not isinstance(options, list) or len(options) != 3:
+            continue
+        options = [clean(o, OPTION_MAX + 1) for o in options]
+        if (
+            not all(options)
+            or any(len(o) > OPTION_MAX for o in options)
+            or len({o.lower() for o in options}) != 3
+        ):
+            continue
+        if len(question) + sum(map(len, options)) + len(fact) > QUIZ_CHARS_MAX:
+            continue
+        if isinstance(choice, bool) or not isinstance(choice, int) or not 0 <= choice <= 2:
+            continue
+        out.append({"question": question, "options": options, "answer": choice, "fact": fact})
+    if not out:
+        raise Unusable("no questions")
+    return out[:6]
+
+
+def check_quiz_answers(count: int) -> Callable[[dict], list[dict]]:
+    def check(answer: dict) -> list[dict]:
+        items = answer["answers"]
+        if not isinstance(items, list) or len(items) != count:
+            raise Unusable("one answer per question")
+        out = []
+        for item in items:
+            choice = item.get("answer") if isinstance(item, dict) else None
+            valid = isinstance(choice, int) and not isinstance(choice, bool) and 0 <= choice <= 2
+            out.append(
+                {"answer": choice if valid else None, "sure": bool(valid and item.get("sure") is True)}
+            )
+        return out
+
+    return check
+
+
+def check_quiz_facts(count: int) -> Callable[[dict], list[bool]]:
+    def check(answer: dict) -> list[bool]:
+        items = answer["facts"]
+        if not isinstance(items, list) or len(items) != count:
+            raise Unusable("one verdict per question")
+        return [isinstance(item, dict) and item.get("true") is True for item in items]
+
+    return check
+
+
+def shuffled(questions: list[dict], rng: random.Random) -> list[dict]:
+    """The models tend to put the right option first. Each right option is moved to a random
+    letter (never the same letter for every question) and the wrong ones are mixed."""
+    slots = [rng.randrange(3) for _ in questions]
+    while len(questions) > 1 and len(set(slots)) == 1:  # never all on one letter
+        slots = [rng.randrange(3) for _ in questions]
+    out = []
+    for q, slot in zip(questions, slots, strict=True):
+        right = q["options"][q["answer"]]
+        wrong = [o for i, o in enumerate(q["options"]) if i != q["answer"]]
+        rng.shuffle(wrong)
+        options = [*wrong[:slot], right, *wrong[slot:]]
+        out.append({**q, "options": options, "answer": slot})
+    return out
+
+
+def checked_questions(candidates: list[dict], answers: list[dict]) -> list[dict]:
+    """The questions the second opinion answered the same way, and was sure of."""
+    return [q for q, a in zip(candidates, answers, strict=True) if a["sure"] and a["answer"] == q["answer"]]
+
+
+class Quiz:
+    """L11: three quiz questions, each answer checked by a second opinion, made into the quiz
+    project's scenes (docs/AUTOPILOT_QUIZ.md)."""
+
+    @staticmethod
+    def work(job: Job):
+        from .quiz import QUIZ_SECONDS_MAX, estimated_length
+
+        i = job.input
+        kept: list[dict] = []
+        seen: list[str] = []  # every question asked so far, kept or not (QAQ-004)
+        provider = ""
+        overhead = estimated_length(i["sport"], [])  # the intro and the outro
+        for _ in range(QUIZ_ROUNDS):
+            avoid = [*i.get("avoid", []), *seen]
+            candidates, provider = ask(
+                "quiz",
+                prompts.quiz_prompt(i["sportName"], QUIZ_QUESTIONS + 2, avoid),
+                {"sport": i["sport"], "avoid": avoid},
+                check_quiz,
+            )
+            fresh = []
+            for q in candidates:  # each question once, even if the model repeats it (QAQ-005)
+                if q["question"].lower() not in {k.lower() for k in seen}:
+                    seen.append(q["question"])
+                    fresh.append(q)
+            if not fresh:
+                continue
+            answers, _ = ask(
+                "quiz_check",
+                prompts.quiz_check_prompt(fresh),
+                {"questions": fresh},
+                check_quiz_answers(len(fresh)),
+                reverse=True,
+            )
+            agreed = checked_questions(fresh, answers)
+            if agreed:
+                # The second opinion answered the same way; now the answer and the fact sentence
+                # read aloud are checked as stated.
+                verdicts, _ = ask(
+                    "quiz_facts",
+                    prompts.quiz_fact_prompt(agreed),
+                    {"questions": agreed},
+                    check_quiz_facts(len(agreed)),
+                    reverse=True,
+                )
+                for q, ok in zip(agreed, verdicts, strict=True):
+                    # A question that would make the quiz too long to render is left out (QAQ-001).
+                    # Each question gets an even share of the time the intro and outro leave.
+                    share = (QUIZ_SECONDS_MAX - overhead) * (len(kept) + 1) / QUIZ_QUESTIONS
+                    if ok and estimated_length(i["sport"], [*kept, q]) - overhead <= share:
+                        kept.append(q)
+            if len(kept) >= QUIZ_QUESTIONS:
+                rng = random.Random(str(job.id))  # noqa: S311 - not for security
+                return shuffled(kept[:QUIZ_QUESTIONS], rng), provider
+        raise JobFailed(
+            "provider_failed",
+            "Not enough quiz questions could be checked. The next run asks again.",
+        )
+
+    @staticmethod
+    def apply(job: Job, questions: list[dict]) -> dict:
+        from . import quiz
+
+        project = db.session.execute(
+            select(Project)
+            .where(Project.id == job.project_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one()
+        quiz.fill_project(project, job.input["sport"], questions)
+        return {"questions": len(questions)}
+
+    @staticmethod
+    def on_stop(job: Job) -> None:
+        # A failed or cancelled quiz leaves an empty draft, which the autopilot marks failed (Q-1).
+        project = db.session.get(Project, job.project_id)
+        if project is not None and project.status == "scripting":
+            project.status = "draft"
+
+
 class Hooks:
     """B9: three alternative opening lines. Choosing one is an ordinary scene edit."""
 
@@ -489,5 +666,6 @@ TYPES = {
     "ideas": Ideas, "script": Script, "rewrite_scene": RewriteScene, "hooks": Hooks,
     "voice": VoiceJob, "visual": VisualJob, "render": RenderJob, "caption": Caption,
     "autopilot_topics": AutopilotTopics,
+    "quiz": Quiz,
     "publish": PublishJob,
 }  # fmt: skip

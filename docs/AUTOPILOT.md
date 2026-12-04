@@ -56,6 +56,7 @@ Each step runs as the creator, through the same functions the screens call, so e
 | L6 | `POST /autopilot/topics/:id/approve` | Publish a Reel that is waiting. `409 render_outdated` if the Reel was edited after its video was made: the autopilot renders it again and it waits once more, so an old video is never published. `409 not_waiting` otherwise |
 | L7 | `POST /autopilot/topics/:id/skip` | Don't publish it (the Reel stays in the library) |
 | L8 | `POST /autopilot/run` | Start the next topic now (one run at a time; it doesn't count as a scheduled slot). `409 queue_empty`, `409 not_started` with the reason |
+| L9 to L11 | `/autopilot/quiz`, `/autopilot/quiz/run` | The quiz autopilot: [AUTOPILOT_QUIZ.md](AUTOPILOT_QUIZ.md). L1 and L2 also carry `playlistTitle`, `playlist` and `playlistAllowed` |
 
 ## Edge cases
 

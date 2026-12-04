@@ -1,4 +1,5 @@
-"""The daily autopilot (docs/AUTOPILOT.md): up to four Reels a day from a topic queue, made and
+"""The daily autopilots: legends (docs/AUTOPILOT.md), up to four Reels a day from a topic queue,
+and quiz (docs/AUTOPILOT_QUIZ.md), fresh quiz questions at each time. Both are made and
 published without the creator starting each step.
 
 Two scheduled tasks drive it. `start_due` creates a project for each creator who has a daily
@@ -46,6 +47,22 @@ REFILL_EVERY = timedelta(hours=5)
 AVOID_MAX = 200
 SUGGEST_MIN, SUGGEST_MAX = 14, 28
 ACTIVE = ("running", "publishing")
+KINDS = ("legends", "quiz")
+# What a new row starts with, per kind (docs/AUTOPILOT_QUIZ.md, "Decisions").
+KIND_DEFAULTS = {
+    "legends": {"playlist_title": "Sports Legends"},
+    "quiz": {
+        "playlist_title": "Sports Quiz",
+        "run_hours_utc": [14],
+        "mix": {"football": 100, "cricket": 0, "f1": 0},
+        "auto_refill": False,
+        "target_seconds": 60,
+    },
+}
+PLAYLIST_SCOPES = (
+    "https://www.googleapis.com/auth/youtube",
+    "https://www.googleapis.com/auth/youtube.force-ssl",
+)
 QUEUE_MAX = 60
 RUNS_SHOWN = 30
 # A run that hasn't finished by then is failed, so it can never block the slots after it (QAP-003).
@@ -86,6 +103,8 @@ def image_prompt_for(project_id, scene_prompt: str) -> tuple[str, str]:
     ).scalar_one_or_none()
     if topic is None:
         return scene_prompt, ""
+    if topic.kind == "quiz":  # no one is named in a quiz's backgrounds (QAQ-007)
+        return scene_prompt, IMAGE_RULE
     # The whole name first, then each of its words, as whole words only (BUG-094).
     names = [topic.subject, *sorted(topic.subject.split(), key=len, reverse=True)]
     cleaned = scene_prompt
@@ -95,15 +114,17 @@ def image_prompt_for(project_id, scene_prompt: str) -> tuple[str, str]:
     return cleaned, IMAGE_RULE
 
 
-def settings_for(user_id, *, lock: bool = False) -> AutopilotSettings:
-    """The creator's settings, created with the defaults on first use (safe when two requests
-    arrive together: QAP-010)."""
+def settings_for(user_id, kind: str = "legends", *, lock: bool = False) -> AutopilotSettings:
+    """The creator's settings for one kind of autopilot, created with that kind's defaults on
+    first use (safe when two requests arrive together: QAP-010)."""
     db.session.execute(
         insert(AutopilotSettings.__table__)
-        .values(user_id=user_id)
-        .on_conflict_do_nothing(index_elements=["user_id"])
+        .values(user_id=user_id, kind=kind, **KIND_DEFAULTS[kind])
+        .on_conflict_do_nothing(index_elements=["user_id", "kind"])
     )
-    query = select(AutopilotSettings).where(AutopilotSettings.user_id == user_id)
+    query = select(AutopilotSettings).where(
+        AutopilotSettings.user_id == user_id, AutopilotSettings.kind == kind
+    )
     return db.session.execute(query.with_for_update() if lock else query).scalar_one()
 
 
@@ -174,7 +195,11 @@ def next_topic(user_id, *, only_in_mix: bool = False) -> AutopilotTopic | None:
     queued = list(
         db.session.execute(
             select(AutopilotTopic)
-            .where(AutopilotTopic.user_id == user_id, AutopilotTopic.status == "queued")
+            .where(
+                AutopilotTopic.user_id == user_id,
+                AutopilotTopic.kind == "legends",
+                AutopilotTopic.status == "queued",
+            )
             .order_by(AutopilotTopic.position, AutopilotTopic.created_at)
         ).scalars()
     )
@@ -186,18 +211,28 @@ def next_topic(user_id, *, only_in_mix: bool = False) -> AutopilotTopic | None:
     wanted = [c for c in CATEGORIES if mix[c] > 0 and c in available]
     if not wanted or total <= 0:
         return None if only_in_mix else queued[0]
+    sport = pick_sport(user_id, "legends", mix, wanted)
+    return next(t for t in queued if t.category == sport)
+
+
+def pick_sport(user_id, kind: str, mix: dict[str, int], wanted: list[str]) -> str:
+    """The sport among `wanted` furthest below its share of the creator's last runs of this kind."""
+    total = sum(mix.values())
     recent = list(
         db.session.execute(
             select(AutopilotTopic.category)
-            .where(AutopilotTopic.user_id == user_id, AutopilotTopic.status != "queued")
+            .where(
+                AutopilotTopic.user_id == user_id,
+                AutopilotTopic.kind == kind,
+                AutopilotTopic.status != "queued",
+            )
             .order_by(AutopilotTopic.run_on.desc().nulls_last(), AutopilotTopic.updated_at.desc())
             .limit(MIX_WINDOW)
         ).scalars()
     )
     # How many of the next (len + 1) runs each sport should have had, less what it has had.
     behind = {c: mix[c] / total * (len(recent) + 1) - recent.count(c) for c in wanted}
-    sport = max(wanted, key=lambda c: (round(behind[c], 6), mix[c]))
-    return next(t for t in queued if t.category == sport)
+    return max(wanted, key=lambda c: (round(behind[c], 6), mix[c]))
 
 
 def start_next(
@@ -217,9 +252,7 @@ def start_next(
     if slot is not None and settings.last_slot_at is not None and settings.last_slot_at >= slot:
         db.session.rollback()  # another worker started it meanwhile
         return None
-    busy = db.session.execute(
-        select(AutopilotTopic.id).where(AutopilotTopic.user_id == user.id, AutopilotTopic.status == "running")
-    ).first()
+    busy = _busy(user.id, "legends")
     topic = None if busy else next_topic(user.id, only_in_mix=slot is not None)
     if topic is None:
         if slot is not None and not busy:
@@ -263,22 +296,146 @@ def start_next(
     return db.session.get(AutopilotTopic, topic_id)
 
 
+def _busy(user_id, kind: str) -> bool:
+    """One run of each kind at a time (Q-2)."""
+    return (
+        db.session.execute(
+            select(AutopilotTopic.id)
+            .where(
+                AutopilotTopic.user_id == user_id,
+                AutopilotTopic.kind == kind,
+                AutopilotTopic.status == "running",
+            )
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
+def start_quiz(
+    user: User, *, today: datetime | None = None, slot: datetime | None = None
+) -> AutopilotTopic | None:
+    """Starts a quiz run: a project and the job that writes and checks its questions
+    (docs/AUTOPILOT_QUIZ.md). The same rules as `start_next`: one at a time, and a slot counts
+    as handled whatever happens. Returns the topic, or None when a quiz is being made or no
+    sport has a share."""
+    from .quiz import recent_questions, sport_name, sport_title
+    from .routes.projects import start_llm_job
+
+    today = today or utc_now()
+    g.user = user
+    settings = settings_for(user.id, "quiz", lock=True)
+    if slot is not None and settings.last_slot_at is not None and settings.last_slot_at >= slot:
+        db.session.rollback()
+        return None
+    mix = mix_of(settings)
+    wanted = [c for c in CATEGORIES if mix[c] > 0]
+    if _busy(user.id, "quiz") or not wanted:
+        if slot is not None and wanted:
+            pass  # busy: the slot waits for the next hourly check (AP-11)
+        elif slot is not None:
+            settings.last_slot_at = slot
+        db.session.commit()
+        return None
+    sport = pick_sport(user.id, "quiz", mix, wanted)
+    position = (
+        db.session.execute(
+            select(func.coalesce(func.max(AutopilotTopic.position), 0)).where(
+                AutopilotTopic.user_id == user.id
+            )
+        ).scalar_one()
+        + 1
+    )
+    topic = AutopilotTopic(
+        id=uuid.uuid4(),
+        kind="quiz",
+        user_id=user.id,
+        position=position,
+        category=sport,
+        subject=f"{sport_title(sport)} quiz"[:80],
+        angle="The questions are being written.",
+        status="running",
+        run_on=today.date(),
+    )
+    db.session.add(topic)
+    db.session.flush()
+    topic_id = topic.id
+    try:
+        project = Project(
+            user_id=user.id,
+            topic=f"{sport_title(sport)} legends quiz",
+            tone="educational",
+            mode="faceless",
+            target_seconds=60,
+            style="cinematic",
+            character="",
+            voice_id=user.default_voice_id,
+            settings={**DEFAULT_SETTINGS, "captionStyle": user.default_caption_style, "showCaptions": False},
+            status="scripting",
+        )
+        db.session.add(project)
+        db.session.flush()
+        job = start_llm_job(
+            "quiz",
+            project=project,
+            input={"sport": sport, "sportName": sport_name(sport), "avoid": recent_questions(user.id)},
+        )
+        topic.project_id = project.id
+        if slot is not None:
+            settings.last_slot_at = slot
+        db.session.commit()
+        jobs.dispatch([job])
+    except ApiError as e:
+        db.session.rollback()
+        g.user = user
+        settings = settings_for(user.id, "quiz", lock=True)
+        failed = AutopilotTopic(
+            id=topic_id,
+            kind="quiz",
+            user_id=user.id,
+            position=position,
+            category=sport,
+            subject=f"{sport_title(sport)} quiz"[:80],
+            angle="No questions were written.",
+            status="failed",
+            error=e.message[:300],
+            run_on=today.date(),
+        )
+        db.session.add(failed)
+        if slot is not None:
+            settings.last_slot_at = slot
+        db.session.commit()
+    return db.session.get(AutopilotTopic, topic_id)
+
+
 def start_due(at: datetime | None = None) -> int:
     """Hourly: refills every creator's queue if it is running low, then, for every creator with
     a daily time that has come and isn't handled yet, starts that slot's Reel (AP-6)."""
     at = at or utc_now()
     rows = db.session.execute(
         select(
-            AutopilotSettings.user_id, AutopilotSettings.run_hours_utc, AutopilotSettings.last_slot_at
+            AutopilotSettings.user_id,
+            AutopilotSettings.kind,
+            AutopilotSettings.run_hours_utc,
+            AutopilotSettings.last_slot_at,
         ).where(AutopilotSettings.enabled.is_(True))
     ).all()
     db.session.commit()
     started = 0
-    for user_id, hours, last_slot_at in rows:
+    for user_id, kind, hours, last_slot_at in rows:
         user = db.session.get(User, user_id)
         if user is None or user.deleted_at is not None or user.disabled_at is not None:
             continue
         slot = slot_for(hours, at)
+        if kind == "quiz":
+            if slot is not None and (last_slot_at is None or last_slot_at < slot):
+                try:
+                    topic = start_quiz(user, today=at, slot=slot)
+                    started += 1 if topic is not None and topic.status == "running" else 0
+                except Exception:  # noqa: BLE001 - one creator's trouble never stops the others
+                    db.session.rollback()
+                    log.exception("quiz autopilot could not start", extra={"user_id": str(user_id)})
+            continue
         if slot is not None and (last_slot_at is None or last_slot_at < slot):
             try:
                 topic = start_next(user, today=at, slot=slot)
@@ -309,7 +466,7 @@ def suggest(user: User) -> Job:
     count = min(SUGGEST_MAX, max(SUGGEST_MIN, 7 * len(settings.run_hours_utc or DEFAULT_HOURS)))
     known = db.session.execute(
         select(AutopilotTopic.subject, AutopilotTopic.angle)
-        .where(AutopilotTopic.user_id == user.id)
+        .where(AutopilotTopic.user_id == user.id, AutopilotTopic.kind == "legends")
         .order_by(AutopilotTopic.created_at.desc())
         .limit(AVOID_MAX)
     ).all()
@@ -337,6 +494,7 @@ def refill_if_low(user: User) -> bool:
         .select_from(AutopilotTopic)
         .where(
             AutopilotTopic.user_id == user.id,
+            AutopilotTopic.kind == "legends",
             AutopilotTopic.status == "queued",
             AutopilotTopic.category.in_(in_mix),
         )
@@ -400,7 +558,7 @@ def publish(topic: AutopilotTopic, project: Project) -> None:
         "post_failed",
     ):
         raise ApiError(409, "render_outdated", "The Reel was edited after its video was made.")
-    settings = settings_for(topic.user_id)
+    settings = settings_for(topic.user_id, topic.kind)
     try:
         body = PublishBody.model_validate(
             {
@@ -451,6 +609,7 @@ def advance(topic_id) -> None:
         if status == "posted":
             topic.status, topic.error = "published", None
             db.session.commit()
+            add_to_playlist(topic_id)
         elif status != "posting":
             post = db.session.execute(
                 select(Post).where(Post.project_id == project.id).order_by(Post.created_at.desc()).limit(1)
@@ -464,7 +623,7 @@ def advance(topic_id) -> None:
         db.session.rollback()  # still working
         return
     if status == "draft" and not project.scenes:
-        job = _latest_job(project.id, "script")
+        job = _latest_job(project.id, "quiz" if topic.kind == "quiz" else "script")
         return _fail(topic_id, (job.error_message if job else None) or "The script couldn't be written.")
     if status == "needs_attention":
         return _fail(topic_id, "Some scenes couldn't be made. Open the Reel to retry them.")
@@ -473,6 +632,7 @@ def advance(topic_id) -> None:
     if status == "posted":
         topic.status = "published"
         db.session.commit()
+        add_to_playlist(topic_id)
         return
 
     try:
@@ -497,7 +657,7 @@ def advance(topic_id) -> None:
                 _start_caption(topic, project)
             elif caption is not None and caption.state in ("queued", "running"):
                 db.session.rollback()
-            elif settings_for(user.id).mode == "auto":
+            elif settings_for(user.id, topic.kind).mode == "auto":
                 publish(topic, project)
             else:
                 topic.status, topic.error = "awaiting_approval", None
@@ -510,6 +670,77 @@ def advance(topic_id) -> None:
             _wait_for_creator(topic_id, e.message)
         else:
             _fail(topic_id, e.message)
+
+
+# ---------------------------------------------------------------- playlists
+
+
+def playlist_allowed(account) -> bool:
+    """Whether the YouTube connection may change playlists (docs/AUTOPILOT_QUIZ.md)."""
+    return account is not None and any(s in (account.scopes or []) for s in PLAYLIST_SCOPES)
+
+
+def add_to_playlist(topic_id) -> None:
+    """Adds a published Short to its autopilot's playlist, making the playlist on first use. A
+    failure never unpublishes anything: the reason is noted on the run (Q-3, Q-4)."""
+    from . import connections
+    from .models import YoutubeAccount
+    from .providers.publish import PublishError, youtube
+
+    topic = db.session.get(AutopilotTopic, topic_id)
+    if topic is None or topic.project_id is None:
+        return
+    settings = settings_for(topic.user_id, topic.kind)
+    title = (settings.playlist_title or "").strip()
+    post = db.session.execute(
+        select(Post)
+        .where(Post.project_id == topic.project_id, Post.state == "published")
+        .order_by(Post.created_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    account = db.session.query(YoutubeAccount).filter_by(user_id=topic.user_id).one_or_none()
+    db.session.commit()
+    if not title or post is None or not post.media_id:
+        return
+
+    def note(message: str) -> None:
+        found = db.session.get(AutopilotTopic, topic_id)
+        if found is not None:
+            found.error = message[:300]
+            db.session.commit()
+
+    if account is None or account.status != "connected" or not playlist_allowed(account):
+        return note("Not added to the playlist: reconnect YouTube to allow playlists.")
+    client = youtube(current_settings())
+    try:
+        token = connections.access_token(account.id)
+        playlist_id = settings.playlist_id
+        if playlist_id and not client.playlist_exists(token, playlist_id):
+            playlist_id = None  # deleted on YouTube: made again (Q-4)
+        if not playlist_id:
+            # The playlist is as visible as the Shorts the autopilot publishes.
+            playlist_id = client.create_playlist(token, title, settings.visibility)
+            locked = settings_for(topic.user_id, topic.kind, lock=True)
+            locked.playlist_id = playlist_id
+            db.session.commit()
+        client.add_to_playlist(token, playlist_id, post.media_id)
+    except (PublishError, ApiError) as e:
+        db.session.rollback()
+        log.info("autopilot: playlist not updated", extra={"topic_id": str(topic_id), "reason": str(e)})
+        reason = (
+            e.message
+            if isinstance(e, ApiError)
+            else "YouTube's daily limit is reached; the next Short is added."
+            if e.code == "quota_exceeded"
+            else jobs.MESSAGES.get(e.code, "YouTube refused it.")
+        )
+        note(f"Not added to the playlist: {reason}")
+
+
+def current_settings():
+    from flask import current_app
+
+    return current_app.extensions["settings"]
 
 
 def _start_caption(topic: AutopilotTopic, project: Project) -> None:
@@ -626,8 +857,16 @@ def topic_json(topic: AutopilotTopic) -> dict:
     return out
 
 
-def settings_json(settings: AutopilotSettings) -> dict:
+def settings_json(settings: AutopilotSettings, account=None) -> dict:
     return {
+        "playlistTitle": settings.playlist_title,
+        "playlist": {
+            "id": settings.playlist_id,
+            "url": f"https://www.youtube.com/playlist?list={settings.playlist_id}",
+        }
+        if settings.playlist_id
+        else None,
+        "playlistAllowed": playlist_allowed(account),
         "enabled": settings.enabled,
         "mode": settings.mode,
         "runHoursUtc": sorted(settings.run_hours_utc or DEFAULT_HOURS),

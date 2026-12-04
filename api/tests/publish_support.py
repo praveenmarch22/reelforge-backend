@@ -63,6 +63,8 @@ def reset_mock() -> None:
     MockYouTube.fail_with, MockYouTube.no_channel, MockYouTube.processing = None, False, "processed"
     MockYouTube.uploads.clear()
     MockYouTube.revoked.clear()
+    MockYouTube.playlists.clear()
+    MockYouTube.playlist_fail_with = None
     # A job a test started but didn't run must not run in the next test.
     jobs.manual_queue.clear()
 

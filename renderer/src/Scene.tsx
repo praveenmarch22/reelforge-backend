@@ -10,6 +10,7 @@ import {
   useCurrentFrame,
 } from 'remotion';
 import {Captions} from './Captions';
+import {QuizCard} from './QuizCard';
 import type {CaptionStyle, Motion, TimelineScene} from './types';
 import {MOOD_GRADIENTS, resolveSrc} from './util';
 
@@ -132,7 +133,11 @@ export const SceneView: React.FC<{
     <Visual scene={scene} fps={fps} onMediaError={onMediaError} />
     {/* Darken the lower half slightly so captions stay readable on bright footage. */}
     <AbsoluteFill style={{background: 'linear-gradient(180deg, rgba(0,0,0,0) 45%, rgba(0,0,0,0.45) 100%)'}} />
-    <OnScreenText text={scene.onScreenText} fps={fps} />
+    {scene.quiz ? (
+      <QuizCard part={scene.quiz} fps={fps} durationInFrames={scene.durationInFrames} />
+    ) : (
+      <OnScreenText text={scene.onScreenText} fps={fps} />
+    )}
     {showCaptions ? <Captions words={scene.words} fps={fps} styleName={captionStyle} /> : null}
     {scene.voice.src ? <Audio src={resolveSrc(scene.voice.src)} volume={voiceVolume} onError={onMediaError} /> : null}
   </AbsoluteFill>

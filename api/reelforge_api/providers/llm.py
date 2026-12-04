@@ -192,6 +192,39 @@ class MockLLM:
             ]
         }
 
+    def _quiz(self, c: dict) -> dict:
+        # Numbered after the questions already asked, so a second round brings new ones.
+        start = len(c.get("avoid", [])) + 1
+        sport = c["sport"]
+        return {
+            "questions": [
+                {
+                    "question": f"Which {sport} legend set record number {n}?",
+                    "options": [f"Legend {n}A", f"Legend {n}B", f"Legend {n}C"],
+                    "answer": n % 3,
+                    "fact": f"Record number {n} still stands.",
+                }
+                for n in range(start, start + 5)
+            ]
+        }
+
+    def _quiz_check(self, c: dict) -> dict:
+        # Agrees with every question, unless its text says otherwise: [unsure] or [disagree].
+        out = []
+        for q in c["questions"]:
+            wrong = "[disagree]" in q["question"]
+            out.append(
+                {
+                    "answer": (q["answer"] + 1) % 3 if wrong else q["answer"],
+                    "sure": "[unsure]" not in q["question"],
+                }
+            )
+        return {"answers": out}
+
+    def _quiz_facts(self, c: dict) -> dict:
+        # Every fact is true, unless it says otherwise: [false].
+        return {"facts": [{"true": "[false]" not in (q.get("fact") or "")} for q in c["questions"]]}
+
     def _caption(self, c: dict) -> dict:
         topic = c.get("topic") or c.get("title") or "this"
         return {

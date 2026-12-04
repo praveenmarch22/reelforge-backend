@@ -343,6 +343,7 @@ class AutopilotSettings(db.Model):
     __tablename__ = "autopilot_settings"
 
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    kind: Mapped[str] = mapped_column(Text, primary_key=True, server_default="legends")
     enabled: Mapped[bool] = mapped_column(server_default=text("false"))
     mode: Mapped[str] = mapped_column(Text, server_default="approve")
     run_hours_utc: Mapped[list[int]] = mapped_column(ARRAY(SmallInteger), server_default=text("'{17}'"))
@@ -354,6 +355,8 @@ class AutopilotSettings(db.Model):
     target_seconds: Mapped[int] = mapped_column(SmallInteger, server_default=text("30"))
     visibility: Mapped[str] = mapped_column(Text, server_default="public")
     last_slot_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    playlist_title: Mapped[str] = mapped_column(Text, server_default="")
+    playlist_id: Mapped[str | None] = mapped_column(Text)
 
 
 class AutopilotTopic(db.Model):
@@ -361,6 +364,7 @@ class AutopilotTopic(db.Model):
 
     id: Mapped[uuid.UUID] = _uuid_pk()
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(Text, server_default="legends")
     position: Mapped[int] = mapped_column(Integer)
     category: Mapped[str] = mapped_column(Text)
     subject: Mapped[str] = mapped_column(Text)

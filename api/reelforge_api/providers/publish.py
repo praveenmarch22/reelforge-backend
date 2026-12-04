@@ -20,6 +20,8 @@ UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
+    # Playlists for the autopilots (docs/AUTOPILOT_QUIZ.md); upload alone can't change them.
+    "https://www.googleapis.com/auth/youtube",
 ]
 CHUNK = 8 * 1024 * 1024  # a multiple of 256 KB, as resumable uploads require
 TIMEOUT = (10, 120)
@@ -245,6 +247,47 @@ class YouTube:
         items = answer.json().get("items") or []
         return items[0] if items else None
 
+    # -------------------------------------------------------------- playlists
+
+    @_retrying
+    def playlist_exists(self, access_token: str, playlist_id: str) -> bool:
+        answer = requests.get(
+            f"{API}/playlists",
+            params={"part": "id", "id": playlist_id},
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=TIMEOUT,
+        )
+        _raise_for(answer)
+        return bool(answer.json().get("items"))
+
+    @_retrying
+    def create_playlist(self, access_token: str, title: str, privacy: str) -> str:
+        answer = requests.post(
+            f"{API}/playlists",
+            params={"part": "snippet,status"},
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={"snippet": {"title": title}, "status": {"privacyStatus": privacy}},
+            timeout=TIMEOUT,
+        )
+        _raise_for(answer)
+        return answer.json()["id"]
+
+    @_retrying
+    def add_to_playlist(self, access_token: str, playlist_id: str, video_id: str) -> None:
+        answer = requests.post(
+            f"{API}/playlistItems",
+            params={"part": "snippet"},
+            headers={"Authorization": f"Bearer {access_token}"},
+            json={
+                "snippet": {
+                    "playlistId": playlist_id,
+                    "resourceId": {"kind": "youtube#video", "videoId": video_id},
+                }
+            },
+            timeout=TIMEOUT,
+        )
+        _raise_for(answer)
+
 
 def _received(answer: requests.Response) -> int:
     # "Range: bytes=0-1048575" means bytes up to 1048575 arrived; no header means none.
@@ -261,6 +304,9 @@ class MockYouTube:
     processing = "processed"
     uploads: list[dict] = []
     revoked: list[str] = []
+    # Playlists: id -> [video ids]. `playlist_fail_with`: a PublishError code for the next call.
+    playlists: dict[str, list[str]] = {}
+    playlist_fail_with: str | None = None
 
     def __init__(self, settings):
         self.redirect_uri = settings.youtube_redirect_uri
@@ -312,6 +358,36 @@ class MockYouTube:
             "status": {"uploadStatus": MockYouTube.processing, "privacyStatus": "private"},
             "processingDetails": {"processingStatus": "succeeded"},
         }
+
+
+def _mock_playlist_call() -> None:
+    if MockYouTube.playlist_fail_with:
+        code, MockYouTube.playlist_fail_with = MockYouTube.playlist_fail_with, None
+        raise PublishError(code)
+
+
+def _mock_playlist_exists(self, access_token: str, playlist_id: str) -> bool:  # noqa: ARG001
+    _mock_playlist_call()
+    return playlist_id in MockYouTube.playlists
+
+
+def _mock_create_playlist(self, access_token: str, title: str, privacy: str) -> str:  # noqa: ARG001
+    _mock_playlist_call()
+    playlist_id = f"PLmock{len(MockYouTube.playlists) + 1}"
+    MockYouTube.playlists[playlist_id] = []
+    return playlist_id
+
+
+def _mock_add_to_playlist(self, access_token: str, playlist_id: str, video_id: str) -> None:  # noqa: ARG001
+    _mock_playlist_call()
+    if playlist_id not in MockYouTube.playlists:
+        raise PublishError("upload_failed", "playlist not found")
+    MockYouTube.playlists[playlist_id].append(video_id)
+
+
+MockYouTube.playlist_exists = _mock_playlist_exists
+MockYouTube.create_playlist = _mock_create_playlist
+MockYouTube.add_to_playlist = _mock_add_to_playlist
 
 
 def youtube(settings):

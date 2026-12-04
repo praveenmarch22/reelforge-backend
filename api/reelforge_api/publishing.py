@@ -20,12 +20,15 @@ from . import connections, jobs
 from .auth import current_user
 from .errors import ApiError
 from .extensions import db
-from .models import Asset, Job, Post, Project, Render, YoutubeAccount
+from .models import Asset, AutopilotTopic, Job, Post, Project, Render, YoutubeAccount
 from .providers.publish import CHUNK, PublishError, pause, youtube
 from .sessions import now
 from .storage import get_storage
 
 log = logging.getLogger(__name__)
+
+GENERAL_CATEGORY = "22"  # YouTube's People & Blogs
+SPORTS_CATEGORY = "17"  # YouTube's Sports
 
 ACTIVE = ("queued", "uploading", "processing")
 PROCESSING_POLLS = 60  # every 10 s: up to 10 minutes for YouTube's processing (YT-10)
@@ -248,6 +251,15 @@ class PublishJob:
         if post_row is None or asset is None:
             raise jobs.JobFailed("internal_error")
         hashtags = job.input.get("hashtags", [])
+        # Autopilot Shorts are sports, in English: telling YouTube so helps it find their viewers.
+        # Other Reels can be about anything, in any language, and keep the general category.
+        sports = (
+            db.session.execute(
+                select(AutopilotTopic.id).where(AutopilotTopic.project_id == post_row.project_id).limit(1)
+            ).scalar_one_or_none()
+            is not None
+        )
+        language = {"defaultLanguage": "en", "defaultAudioLanguage": "en"} if sports else {}
         post = {
             "id": post_row.id,
             "sessionUrl": post_row.container_id,
@@ -259,7 +271,8 @@ class PublishJob:
                     "title": post_row.title,
                     "description": description(post_row.caption, hashtags, job.input.get("credits")),
                     "tags": youtube_tags(hashtags),
-                    "categoryId": "22",  # People & Blogs
+                    "categoryId": SPORTS_CATEGORY if sports else GENERAL_CATEGORY,
+                    **language,
                 },
                 "status": {
                     "privacyStatus": post_row.visibility,

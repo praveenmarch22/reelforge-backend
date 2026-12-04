@@ -611,3 +611,13 @@ def test_quiz_jobs_run_on_the_language_model_queue():
     from reelforge_api import jobs
 
     assert jobs.QUEUES["quiz"] == "llm"
+
+
+def test_autopilot_shorts_are_uploaded_as_sports_in_english(app):
+    me = quiz_creator(app, mode="auto")
+    run = run_quiz(me.browser)
+    finish(app)
+    assert quiz_run(me.browser, run["id"])["status"] == "published"
+    snippet = MockYouTube.uploads[-1]["metadata"]["snippet"]
+    assert snippet["categoryId"] == "17"
+    assert (snippet["defaultLanguage"], snippet["defaultAudioLanguage"]) == ("en", "en")

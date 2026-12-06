@@ -34,6 +34,7 @@ from .publish_support import BODY as PUBLISH_BODY
 from .render_support import ready_project, started
 from .render_support import reset_mock as reset_render_mock
 from .support import Browser, assert_error, assert_invalid
+from .test_generate_and_timeline import timeline
 from .test_publishing import connect
 from .voice_support import no_real_voice_services  # noqa: F401 - autouse fixture
 
@@ -2356,6 +2357,49 @@ def test_a_failed_render_fails_the_topic_and_gives_the_credits_back(app):
     assert get_project(me.browser, run["projectId"])["status"] == "render_failed"
     assert balance(me.browser) == before
     assert failed["video"] is None and tick(app) == 0
+
+
+def frame_inside(browser: Browser, project_id: str, scene_number: int) -> int:
+    """A frame in the middle of that scene of the Reel's timeline."""
+    scene = timeline(browser, project_id)["timeline"]["scenes"][scene_number - 1]
+    return scene["startFrame"] + scene["durationInFrames"] // 2
+
+
+def test_a_render_that_fails_on_one_clip_is_tried_again_with_an_image_in_its_place(app):
+    me = creator(app)
+    add(me.browser)
+    run = run_now(me.browser)
+    drive_to(app, me.browser, run["projectId"], "ready")
+    before = balance(me.browser)
+    frame = frame_inside(me.browser, run["projectId"], 2)
+    MockRenderService.fail_next = 2
+    MockRenderService.fail_error = f"waiting for the page to render the component at frame {frame} failed"
+    finish(app)
+    waiting = topic_of(me.browser, run["id"])
+    assert waiting["status"] == "awaiting_approval", waiting
+    project = get_project(me.browser, run["projectId"])
+    assert project["status"] == "rendered" and project["latestRender"]["state"] == "succeeded"
+    sources = [s["visualSource"] for s in sorted(project["scenes"], key=lambda s: s["position"])]
+    assert sources[1] == "ai_image"
+    assert sources[:1] + sources[2:] == ["stock"] * (len(sources) - 1)
+    # The image is paid for like any AI image.
+    assert balance(me.browser) < before
+
+
+def test_the_image_in_place_of_a_clip_is_tried_only_once(app):
+    me = creator(app)
+    add(me.browser)
+    run = run_now(me.browser)
+    drive_to(app, me.browser, run["projectId"], "ready")
+    frame = frame_inside(me.browser, run["projectId"], 1)
+    MockRenderService.fail_next = 4  # both attempts of both renders
+    MockRenderService.fail_error = f"timeout at frame {frame}"
+    finish(app)
+    failed = topic_of(me.browser, run["id"])
+    assert failed["status"] == "failed"
+    assert failed["error"] == "The video couldn't be rendered. Open the Reel to try again."
+    assert len({r["id"].rsplit("-", 1)[0] for r in MockRenderService.started}) == 2
+    assert tick(app) == 0
 
 
 def test_a_failed_caption_job_still_proceeds_with_the_reels_title(app, monkeypatch):

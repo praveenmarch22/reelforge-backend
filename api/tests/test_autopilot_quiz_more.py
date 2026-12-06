@@ -331,7 +331,7 @@ def test_l7_skip_a_waiting_quiz_keeps_the_reel_and_publishes_nothing(app):
     assert res.status_code == 200, res.get_data(as_text=True)
     skipped = quiz_run(me.browser, waiting["id"])
     assert skipped["status"] == "skipped" and skipped["error"] is None and skipped["url"] is None
-    assert skipped["title"] == "Football legends quiz: can you get all 3?"
+    assert skipped["title"] == "Which football legend set record number 1? | Football quiz"
     project = get_project(me.browser, waiting["projectId"])
     assert project["status"] == "rendered" and project["latestRender"]["state"] == "succeeded"
     assert tick(app) == 0 and MockYouTube.uploads == [] and MockYouTube.playlists == {}
@@ -359,7 +359,9 @@ def test_l6_publishes_the_quiz_with_its_own_visibility_and_post_text(app):
     finish(app)
     [upload] = MockYouTube.uploads
     assert upload["metadata"]["status"]["privacyStatus"] == "unlisted"
-    assert upload["metadata"]["snippet"]["title"] == "Football legends quiz: can you get all 3?"
+    assert (
+        upload["metadata"]["snippet"]["title"] == "Which football legend set record number 1? | Football quiz"
+    )
     assert "Legend 1" not in upload["metadata"]["snippet"]["description"]  # no answer given away
     done = quiz_run(me.browser, waiting["id"])
     assert done["status"] == "published" and done["error"] is None and done["url"]

@@ -76,6 +76,19 @@ def answer_line(q: dict) -> str:
     return f"It's {LETTERS[right]}, {q['options'][right]}! {q['fact']}".strip()
 
 
+def post_title(sport: str, questions: list[dict]) -> str:
+    """The YouTube title: the first question, so each quiz's title is its own (the same title
+    every day looked like repeated content). It asks; it never gives an answer."""
+    tail = f" | {sport_title(sport)} quiz"
+    first = (questions[0]["question"] if questions else "").strip()
+    if not first:
+        return f"{sport_title(sport)} legends quiz"
+    room = 100 - len(tail)
+    if len(first) > room:
+        first = first[: room - 1].rsplit(" ", 1)[0].rstrip(",;:") + "…"
+    return first + tail
+
+
 def estimated_length(sport: str, questions: list[dict]) -> float:
     """About how long the quiz runs: every line read aloud, each countdown, and a little room
     between scenes (QAQ-001)."""
@@ -137,7 +150,7 @@ def fill_project(project: Project, sport: str, questions: list[dict]) -> None:
     if project.title in ("Untitled Reel", ""):
         project.title = f"{sport_title(sport)} legends quiz"
     # The post text is fixed: a caption written from the narration could give the answers away.
-    project.post_title = f"{sport_title(sport)} legends quiz: can you get all {len(questions)}?"[:100]
+    project.post_title = post_title(sport, questions)
     project.post_caption = (
         f"{len(questions)} {sport_name(sport)} legends questions, {COUNTDOWN_SECONDS} seconds each. "
         "Comment your score and follow for the next quiz."

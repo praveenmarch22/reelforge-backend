@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 import time
 import uuid
 from typing import Any
@@ -87,9 +88,10 @@ class HttpRenderService:
 
 class MockRenderService:
     """Offline stand-in for tests and development: stores a tiny file in place of the MP4.
-    `fail_next` makes that many attempts fail; `started` lists what was asked."""
+    `fail_next` makes that many attempts fail, with `fail_error`; `started` lists what was asked."""
 
     fail_next = 0
+    fail_error = "mock failure"
     started: list[dict] = []
     _states: dict[str, dict] = {}
 
@@ -100,7 +102,11 @@ class MockRenderService:
         MockRenderService.started.append({"id": service_id, "timeline": timeline})
         if MockRenderService.fail_next > 0:
             MockRenderService.fail_next -= 1
-            self._states[service_id] = {"state": "failed", "progress": 40, "error": "mock failure"}
+            self._states[service_id] = {
+                "state": "failed",
+                "progress": 40,
+                "error": MockRenderService.fail_error,
+            }
             return
         storage = get_storage()
         storage.put_bytes(video["key"], b"\x00\x00\x00\x18ftypmp42mock-render", "video/mp4")
@@ -230,6 +236,27 @@ def _report(job_id, render_id, progress: int) -> None:
     db.session.commit()
 
 
+FRAME = re.compile(r"\bframe (\d+)\b")
+
+
+def _note_failure(job_id, error) -> None:
+    """Keeps the frame a failed attempt stopped at (the service's error names it, as in
+    "... at frame 588"), so the autopilot can replace that scene's clip (docs/AUTOPILOT.md, AP-13)."""
+    found = FRAME.search(str(error or ""))
+    if found is None:
+        return
+    db.session.execute(
+        update(Job).where(Job.id == job_id).values(output={"failedFrame": int(found.group(1))})
+    )
+    db.session.commit()
+
+
+def failed_frame(job: Job | None) -> int | None:
+    """The frame the job's last failed attempt stopped at, if the service said."""
+    frame = (job.output or {}).get("failedFrame") if job is not None and job.state == "failed" else None
+    return frame if isinstance(frame, int) else None
+
+
 def _cancelled(job_id) -> bool:
     state = db.session.execute(select(Job.state).where(Job.id == job_id)).scalar_one_or_none()
     db.session.commit()
@@ -291,6 +318,7 @@ def _attempt(service, service_id: str, job: Job, render_id, attempt: int, built:
                     "a render attempt failed",
                     extra={"job_id": str(job.id), "attempt": attempt, "error": status.get("error")},
                 )
+                _note_failure(job.id, status.get("error"))
                 return None
             if status["state"] == "running":  # waiting behind another render shows no progress
                 _report(job.id, render_id, int(status.get("progress") or 0))

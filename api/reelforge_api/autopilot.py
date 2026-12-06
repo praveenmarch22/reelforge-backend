@@ -21,7 +21,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
-from . import jobs, projects, publishing, reel, renders
+from . import jobs, projects, publishing, reel, renders, visuals
 from .errors import ApiError
 from .extensions import db
 from .models import AutopilotSettings, AutopilotTopic, Job, Post, Project, Render, User
@@ -580,6 +580,59 @@ def publish(topic: AutopilotTopic, project: Project) -> None:
     jobs.dispatch([job])
 
 
+STILL_RETRY = "autopilotStillRetry"
+# A clip that starts within this many frames of the failing one may be the one being drawn
+# (scenes cross-fade into each other).
+NEAR_FRAMES = 15
+
+
+def clip_scene_at(render: Render | None, frame: int | None) -> str | None:
+    """The id of the scene whose video clip the render failed on, from the render's own timeline."""
+    if render is None or frame is None:
+        return None
+    clips = [
+        s for s in (render.timeline or {}).get("scenes", []) if s.get("visual", {}).get("kind") == "video"
+    ]
+    for near in (0, NEAR_FRAMES):
+        for scene in clips:
+            start, length = scene.get("startFrame", 0), scene.get("durationInFrames", 0)
+            if start - near <= frame < start + length + near:
+                return scene.get("id")
+    return None
+
+
+def _still_in_place_of_clip(project: Project) -> bool:
+    """A render that failed on one stock clip (the service timed out drawing a frame of it) is
+    tried once more with an AI image in that scene's place, so the Short still goes out
+    (docs/AUTOPILOT.md, AP-13). True if the new image is being made; the caller commits nothing."""
+    if (project.settings or {}).get(STILL_RETRY):
+        return False  # tried once already
+    job = _latest_job(project.id, "render")
+    render = renders.latest_render(project)
+    scene_id = clip_scene_at(render, renders.failed_frame(job))
+    scene = next((s for s in project.scenes if str(s.id) == scene_id), None)
+    if scene is None or scene.visual_source != "stock" or scene.visual_status != "ready":
+        return False
+    project.settings = {**(project.settings or {}), STILL_RETRY: True}
+    projects.mark_visual_outdated(scene)
+    scene.visual_source = "ai_image"
+    try:
+        visual = visuals.start_visual_job(project, scene)
+    except ApiError as e:
+        log.warning(
+            "no image in place of a failing clip", extra={"project_id": str(project.id), "code": e.code}
+        )
+        db.session.rollback()
+        return False
+    # The scene is being made again: the Reel waits for it, then renders (advance, "ready").
+    project.status = "generating"
+    projects.after_edit(project)
+    log.info("a clip failed to render; trying an image in its place", extra={"project_id": str(project.id)})
+    db.session.commit()
+    jobs.dispatch([visual])
+    return True
+
+
 def advance(topic_id) -> None:
     """Moves one topic's run one step, from its project's status (AP-7)."""
     seen = db.session.get(AutopilotTopic, topic_id)
@@ -628,6 +681,8 @@ def advance(topic_id) -> None:
     if status == "needs_attention":
         return _fail(topic_id, "Some scenes couldn't be made. Open the Reel to retry them.")
     if status == "render_failed":
+        if _still_in_place_of_clip(project):
+            return
         return _fail(topic_id, "The video couldn't be rendered. Open the Reel to try again.")
     if status == "posted":
         topic.status = "published"

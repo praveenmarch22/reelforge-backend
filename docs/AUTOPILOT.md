@@ -32,7 +32,7 @@ flowchart LR
 Two scheduled tasks drive it, using only what exists already (projects, jobs, renders, posts):
 
 - **`autopilot.start`** (hourly): for each creator with autopilot on, finds the latest of today's times that has come (the **slot**). If that slot hasn't been handled, it takes the next queued topic and creates its project, then refills the queue if it is low.
-- **`autopilot.advance`** (every 2 minutes): moves each running topic one step, by looking at its project's status: `draft` → Generate; `ready` → Render; `rendered` → write the post text, then publish or wait. A failed step marks the topic `failed` with the reason; nothing is retried automatically.
+- **`autopilot.advance`** (every 2 minutes): moves each running topic one step, by looking at its project's status: `draft` → Generate; `ready` → Render; `rendered` → write the post text, then publish or wait. A failed step marks the topic `failed` with the reason; nothing is retried automatically, except a render that fails on one stock clip (AP-13).
 
 **Which topic is next.** The sport whose share of the creator's last 20 runs is furthest below its share in the mix, among the sports that have a queued topic; within the sport, queue order. Ties go to the larger share. If no sport in the mix has a queued topic, a scheduled slot is skipped (a sport at 0 is never made by the schedule); **Make the next one now** takes the first queued topic of any sport. This keeps the mix over time without fixed days, to within about 5 points (the window is 20 runs, so shares below 5 rarely or never run): with 75/15/10 the order starts football, football, cricket, football, football, Formula 1, football.
 
@@ -74,6 +74,7 @@ Each step runs as the creator, through the same functions the screens call, so e
 | AP-11 | The earlier Reel is still being made when the next time comes | The slot waits and starts at the first hourly check after the earlier run ends. If the next time (or 00:00 UTC) comes first, the waiting slot is dropped: keep times at least two hours apart, and avoid 23:00 UTC |
 | AP-12 | The times or the mix are changed during the day | A time added or moved to an hour that has already passed today doesn't run today; the schedule carries on from the next time still to come. The new mix applies from the next run |
 | AP-10 | Autopilot is turned off during a run | The run under way finishes its current path; use **Stop** on the run to end it |
+| AP-13 | The render fails on one stock clip (the render service times out drawing a frame of it, and names the frame) | Once per run, that scene's clip is replaced by an AI image (1 credit) and the Reel is rendered again. If that render fails too, or the frame isn't known, the topic fails as in AP-4 |
 
 ## Screen: `/app/autopilot`
 

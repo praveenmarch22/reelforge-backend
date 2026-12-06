@@ -601,7 +601,7 @@ def test_a_quiz_has_fixed_post_text_and_needs_no_caption_job(app, database):
     row = database.rows(
         "SELECT post_title, post_caption, hashtags FROM projects WHERE id = :p", p=run["projectId"]
     )[0]
-    assert row["post_title"] == "Football legends quiz: can you get all 3?"
+    assert row["post_title"] == "Which football legend set record number 1? | Football quiz"
     assert "Legend" not in row["post_caption"]
     assert row["hashtags"] == ["shorts", "quiz", "football"]
     assert database.value("SELECT count(*) FROM jobs WHERE type = 'caption'") == 0
@@ -621,3 +621,19 @@ def test_autopilot_shorts_are_uploaded_as_sports_in_english(app):
     snippet = MockYouTube.uploads[-1]["metadata"]["snippet"]
     assert snippet["categoryId"] == "17"
     assert (snippet["defaultLanguage"], snippet["defaultAudioLanguage"]) == ("en", "en")
+
+
+def test_each_quiz_title_is_its_first_question_and_fits_youtube():
+    q = {
+        "question": "Who scored the winning goal in the 2010 World Cup Final?",
+        "options": ["A", "B", "C"],
+        "answer": 0,
+    }
+    assert (
+        quiz.post_title("football", [q])
+        == "Who scored the winning goal in the 2010 World Cup Final? | Football quiz"
+    )
+    long = {**q, "question": "Which " + "very " * 30 + "long question is this?"}
+    title = quiz.post_title("f1", [long])
+    assert len(title) <= 100 and title.endswith("… | Formula 1 quiz")
+    assert quiz.post_title("cricket", []) == "Cricket legends quiz"

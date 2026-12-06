@@ -107,5 +107,6 @@ def second_browser(app, account) -> Browser:
 
 def reset_mock() -> None:
     MockRenderService.fail_next = 0
+    MockRenderService.fail_error = "mock failure"
     MockRenderService.started.clear()
     MockRenderService._states.clear()

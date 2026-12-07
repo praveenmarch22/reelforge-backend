@@ -1,6 +1,6 @@
 # Autopilot identity: making the channel's Shorts feel made by a person
 
-Status: **decided 2026-12-07; D-2 and D-3 applied, I-1 to I-3 next**
+Status: **D-2 and D-3 applied 2026-12-07; I-1 to I-3 built 2026-12-07 (migration 0006); I-4 next**
 
 ## Why
 
@@ -31,6 +31,12 @@ What the first two weeks showed (21 videos):
 | I-7 | **Watch numbers**: the YouTube Analytics permission (`yt-analytics.readonly`), and per Short in the runs list: viewed vs swiped away, and the average % watched | The owner sees which openings work, not just views | Medium: a reconnect, the publishing provider, the runs screen |
 
 Each Short stays checked as now: real facts only, no real person shown (QAP-001).
+
+## How I-1 to I-3 work
+
+- `autopilot_settings.narrator` (migration 0006), set on the Autopilot page (L2 `narrator`), legends only.
+- Every legends autopilot script, and every rewrite of one, gets the rules in `autopilot.SCRIPT_RULES` and the narrator, quoted as creator text.
+- QAI-001: the rules ask for no numbers of the model's own working out, and a second model (the providers in reverse order) checks every scene's claims. A doubtful claim is taken out, never replaced. If no model can check, the script fails like any failed script. The check is a safety net, not a guarantee: approve mode is the way to read each Short first.
 
 ## For the owner to do by hand (no code)
 

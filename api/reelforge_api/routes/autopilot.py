@@ -14,7 +14,7 @@ from ..auth import current_user, require_user
 from ..errors import ApiError
 from ..extensions import db
 from ..models import AutopilotTopic, YoutubeAccount
-from ..project_schemas import _line
+from ..project_schemas import _line, _text
 from ..schemas import Body, read_body
 from ..script_rules import TONES
 
@@ -72,6 +72,7 @@ class SettingsBody(Body):
     target_seconds: Literal[15, 30, 60, 90] | None = None
     visibility: Literal["private", "unlisted", "public"] | None = None
     playlist_title: Annotated[str, _line(60)] | None = None
+    narrator: Annotated[str, _text(autopilot.NARRATOR_MAX)] | None = None
 
 
 def _update(kind: str, body: Body) -> None:
@@ -104,7 +105,7 @@ def _update(kind: str, body: Body) -> None:
             "The sport mix must add up to 100.",
             {"fields": {"mix": "Give football, f1 and cricket a share each, adding up to 100."}},
         )
-    for field in ("enabled", "mode", "auto_refill", "tone", "target_seconds", "visibility"):
+    for field in ("enabled", "mode", "auto_refill", "tone", "target_seconds", "visibility", "narrator"):
         value = sent(field)
         if value is not None:
             setattr(settings, field, value)

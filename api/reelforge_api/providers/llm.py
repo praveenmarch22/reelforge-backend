@@ -221,6 +221,17 @@ class MockLLM:
             )
         return {"answers": out}
 
+    def _script_facts(self, c: dict) -> dict:
+        # Every scene is right, unless it says otherwise: [doubtful] is taken out.
+        return {
+            "scenes": [
+                {"ok": True}
+                if "[doubtful]" not in n
+                else {"ok": False, "fixed": n.replace("[doubtful]", "").strip()}
+                for n in c["narrations"]
+            ]
+        }
+
     def _quiz_facts(self, c: dict) -> dict:
         # Every fact is true, unless it says otherwise: [false].
         return {"facts": [{"true": "[false]" not in (q.get("fact") or "")} for q in c["questions"]]}

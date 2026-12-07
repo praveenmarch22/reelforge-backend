@@ -357,6 +357,7 @@ class AutopilotSettings(db.Model):
     last_slot_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     playlist_title: Mapped[str] = mapped_column(Text, server_default="")
     playlist_id: Mapped[str | None] = mapped_column(Text)
+    narrator: Mapped[str] = mapped_column(Text, server_default="")
 
 
 class AutopilotTopic(db.Model):

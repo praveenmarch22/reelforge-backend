@@ -43,7 +43,7 @@ SENNA = {"category": "f1", "subject": "Ayrton Senna", "angle": "The opening lap 
 SACHIN = {"category": "cricket", "subject": "Sachin Tendulkar", "angle": "A hundred international hundreds"}
 SETTINGS_FIELDS = {
     "enabled", "mode", "runHoursUtc", "mix", "autoRefill", "tone", "targetSeconds", "visibility",
-    "lastSlotAt", "playlistTitle", "playlist", "playlistAllowed",
+    "lastSlotAt", "playlistTitle", "playlist", "playlistAllowed", "narrator",
 }  # fmt: skip
 SPORTS = ("football", "f1", "cricket")
 TOPIC_FIELDS = {
@@ -386,6 +386,7 @@ def test_l1_the_defaults_and_the_shape(app):
         "playlistTitle": "Sports Legends",
         "playlist": None,
         "playlistAllowed": False,  # no channel connected yet
+        "narrator": "",
     }
     assert set(found["settings"]) == SETTINGS_FIELDS
     topic = add(me.browser)
@@ -534,7 +535,7 @@ def test_l2_saves_each_setting_and_leaves_the_others(app):
         "enabled": False, "mode": "approve", "runHoursUtc": [0, 6, 12, 23],
         "mix": {"football": 1, "f1": 0, "cricket": 99}, "autoRefill": False, "tone": TONES[-1],
         "targetSeconds": 90, "visibility": "public", "lastSlotAt": found["lastSlotAt"],
-        "playlistTitle": "Sports Legends", "playlist": None, "playlistAllowed": False,
+        "playlistTitle": "Sports Legends", "playlist": None, "playlistAllowed": False, "narrator": "",
     }  # fmt: skip
     # Of the times chosen last, 00:00 had already passed that day: it is left for the next day.
     assert last_slot(me.browser) == DAY_BEFORE.replace(minute=0)
@@ -3235,7 +3236,7 @@ def test_migrations_0004_and_0003_can_be_undone_and_reapplied(app, database):
             upgrade()
             db.session.rollback()
     assert exists("autopilot_topics") and exists("autopilot_settings")
-    assert database.value("SELECT version_num FROM alembic_version") == "0005"
+    assert database.value("SELECT version_num FROM alembic_version") == "0006"
     assert new_job("autopilot_topics") == 1
     for known in (
         "ideas",
@@ -3399,7 +3400,7 @@ def test_migration_0004_converts_the_one_a_day_settings_and_can_be_undone(app, d
             db.session.rollback()
             upgrade()
             db.session.rollback()
-    assert database.value("SELECT version_num FROM alembic_version") == "0005"
+    assert database.value("SELECT version_num FROM alembic_version") == "0006"
 
     def settings_of(who) -> dict:
         found = state(who.browser)["settings"]

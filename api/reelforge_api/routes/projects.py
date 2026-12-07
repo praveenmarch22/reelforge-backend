@@ -75,8 +75,11 @@ def script_input(project: Project, **extra) -> dict:
     from .. import autopilot  # imported here: autopilot imports this module
 
     if "rules" not in extra and autopilot.is_autopilot(project.id):
-        # A script rewritten for an autopilot Reel keeps the rules for real people (QAP-001).
+        # A script rewritten for an autopilot Reel keeps the rules for real people (QAP-001),
+        # and the channel's narrator (docs/AUTOPILOT_IDENTITY.md, I-1).
         extra["rules"] = list(autopilot.SCRIPT_RULES)
+        extra.setdefault("narrator", autopilot.narrator_for(project.id))
+        extra.setdefault("factCheck", True)  # QAI-001: a second model checks every claim
     return {
         **source,
         "tone": project.tone,

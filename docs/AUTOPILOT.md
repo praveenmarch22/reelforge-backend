@@ -13,7 +13,7 @@
 - **Daily times** (editable, 2026-12-02): one to four whole hours in UTC, one Reel at each. Default 17:00 UTC (US midday, European evening). The owner's channel runs three: 03:00, 11:00 and 17:00 UTC (morning, afternoon and night in India; US evening, European late morning, US midday).
 - **Automatic refill** (2026-12-02, on by default): when fewer than two days of topics in the mix are queued, the autopilot asks for suggestions itself, at most once every 5 hours (checked every hour; a request that failed is asked again). A suggested story that has already run is never added again. In fully automatic mode nobody sees these topics before they are published; the screen says so. Without it, three Reels a day empties a queue in days and every slot after that is skipped.
 - **Posting mode:** starts as **approve first** (the Reel is made, the creator presses Publish or Skip). A switch makes it fully automatic. Reason: facts about real people must be right, and YouTube doesn't monetise channels it judges mass-produced.
-- **No real footage and no lookalikes.** Scenes use stock clips and AI images. The script model gets two rules of its own, outside the creator's quoted text: only widely documented facts (no invented quotes, private life or rumours), and visuals that never name or describe a real person. Every AI image prompt of an autopilot Reel starts with a no-face rule and has the legend's name replaced by "the athlete". A script rewritten later keeps the rules.
+- **No real footage and no lookalikes.** Scenes use stock clips and AI images. The script model gets rules of its own, outside the creator's quoted text: only widely documented facts (no invented quotes, private life or rumours), visuals that never name or describe a real person, and the identity rules of [AUTOPILOT_IDENTITY.md](AUTOPILOT_IDENTITY.md) (the opening, the pace, the channel's view). A second model then checks every claim and takes out any it doubts. Every AI image prompt of an autopilot Reel starts with a no-face rule and has the legend's name replaced by "the athlete". A script rewritten later keeps the rules.
 - **Nothing is charged differently:** each Reel costs what the same Reel costs by hand. If the credits run out, the run stops and says so.
 
 ## How it works
@@ -38,7 +38,7 @@ Two scheduled tasks drive it, using only what exists already (projects, jobs, re
 
 Each step runs as the creator, through the same functions the screens call, so every rule (credits, locks, limits) applies unchanged.
 
-## Data (migrations 0003 and 0004)
+## Data (migrations 0003, 0004 and 0006)
 
 **autopilot_settings** (one row per user): `enabled`, `mode` (`approve` | `auto`), `run_hours_utc` (1 to 4 distinct hours), `mix` (sport → share, summing to 100), `auto_refill`, `tone`, `target_seconds`, `visibility`, `last_slot_at` (the start of the last slot handled). Migration 0004 converts `run_hour_utc`, the weekday `rotation` and `last_run_on` into these and drops them.
 
@@ -49,7 +49,7 @@ Each step runs as the creator, through the same functions the screens call, so e
 | # | Endpoint | Purpose |
 |---|---|---|
 | L1 | `GET /autopilot` | Settings, the queue and recent runs |
-| L2 | `PATCH /autopilot` | Change settings: `enabled`, `mode`, `runHoursUtc` (1 to 4 distinct hours 0–23, returned sorted), `mix` (all three sports, whole numbers 0–100 that add up to 100), `autoRefill`, `tone`, `targetSeconds`, `visibility`. Turning it on needs a connected YouTube channel |
+| L2 | `PATCH /autopilot` | Change settings: `enabled`, `mode`, `runHoursUtc` (1 to 4 distinct hours 0–23, returned sorted), `mix` (all three sports, whole numbers 0–100 that add up to 100), `autoRefill`, `tone`, `targetSeconds`, `visibility`, `narrator` (the channel's narrator, up to 500 characters, line breaks allowed; legends only). Turning it on needs a connected YouTube channel |
 | L3 | `POST /autopilot/topics/suggest` | The language model proposes a week of topics in the mix: 7 for each daily time, at least 14 and at most 28 (a job, free). They are added to the queue |
 | L4 | `POST /autopilot/topics` | Add one topic by hand |
 | L5 | `DELETE /autopilot/topics/:id` | Remove a queued topic or a run from the list. For a run under way this is the **stop**: the autopilot takes it no further and the Reel stays as it is |

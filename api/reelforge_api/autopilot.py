@@ -74,7 +74,21 @@ SCRIPT_RULES = (
     "leave it out. No invented quotes, no private life, no rumours.",
     "visual_prompt and stock_query never name or describe a real person. Show places and objects instead: "
     "stadiums, crowds, trophies, cars, pitches, kit, a figure seen from behind or in silhouette.",
+    # The first second decides whether the Short is watched (docs/AUTOPILOT_IDENTITY.md, I-3).
+    "Scene 1 is one sentence of at most 12 words: it names the legend within its first five words and "
+    "states the most surprising fact of the story. Never open with 'Did you know', a question to the "
+    "viewer, or an introduction.",
+    "Scene 1's stock_query shows that moment itself (a ball hitting the net, a trophy lifted, a scoreboard, "
+    "a finish line), not a stadium or a crowd.",
+    # QAI-001: pace without asking for numbers.
+    "Every scene moves the story on: a turn, a contrast, a consequence. No filler sentences. "
+    "Use only numbers that are famous and widely quoted; "
+    "never work out averages, rates or comparisons yourself.",
+    # A point of view, so the Short isn't a summary anyone could make (I-2).
+    "One sentence gives the channel's own view of the story, in the first person, built on the angle in the "
+    "TOPIC. It is worded as an opinion and states no fact of its own. Word it freshly each time.",
 )
+NARRATOR_MAX = 500
 # Put in front of every AI image prompt of an autopilot Reel (QAP-001).
 IMAGE_RULE = "no recognisable real person, no face, figures only from behind or in silhouette"
 
@@ -82,6 +96,26 @@ IMAGE_RULE = "no recognisable real person, no face, figures only from behind or 
 def utc_now() -> datetime:
     """The time the schedule goes by (one place, so tests can set it)."""
     return datetime.now(UTC)
+
+
+def narrator_for(project_id) -> str:
+    """The narrator the creator described for their legends Reels (I-1), for this autopilot
+    project; "" for a quiz, another Reel, or none described."""
+    if project_id is None:
+        return ""
+    return (
+        db.session.execute(
+            select(AutopilotSettings.narrator)
+            .join(AutopilotTopic, AutopilotTopic.user_id == AutopilotSettings.user_id)
+            .where(
+                AutopilotTopic.project_id == project_id,
+                AutopilotTopic.kind == "legends",
+                AutopilotSettings.kind == "legends",
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        or ""
+    )
 
 
 def is_autopilot(project_id) -> bool:
@@ -280,7 +314,14 @@ def start_next(
         job = start_llm_job(
             "script",
             project=project,
-            input=script_input(project, first=True, previousStatus="draft", rules=list(SCRIPT_RULES)),
+            input=script_input(
+                project,
+                first=True,
+                previousStatus="draft",
+                rules=list(SCRIPT_RULES),
+                narrator=settings.narrator,
+                factCheck=True,
+            ),
         )
         topic.status, topic.project_id, topic.run_on, topic.error = "running", project.id, today.date(), None
         if slot is not None:
@@ -931,4 +972,5 @@ def settings_json(settings: AutopilotSettings, account=None) -> dict:
         "targetSeconds": settings.target_seconds,
         "visibility": settings.visibility,
         "lastSlotAt": _iso(settings.last_slot_at),
+        **({"narrator": settings.narrator} if settings.kind == "legends" else {}),
     }

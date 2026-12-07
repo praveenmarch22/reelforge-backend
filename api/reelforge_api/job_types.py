@@ -11,6 +11,7 @@ Every type has three steps, called by jobs.run():
 
 from __future__ import annotations
 
+import logging
 import random
 import re
 import unicodedata
@@ -43,6 +44,8 @@ from .script_rules import (
 )
 
 # ---------------------------------------------------------------- the language model
+
+log = logging.getLogger(__name__)
 
 
 def enabled_llm_names() -> list[str]:
@@ -177,6 +180,43 @@ def check_script(answer: dict) -> dict:
     return {**_script_meta(answer), "scenes": scenes}
 
 
+def check_script_facts(narrations: list[str]) -> Callable[[dict], list[str]]:
+    """Each scene's narration as the checker left it: unchanged, or with the doubtful claim taken
+    out (docs/AUTOPILOT_IDENTITY.md, QAI-001)."""
+
+    def check(answer: dict) -> list[str]:
+        items = answer["scenes"]
+        if not isinstance(items, list) or len(items) != len(narrations):
+            raise Unusable("one verdict per scene")
+        out = []
+        for narration, item in zip(narrations, items, strict=True):
+            if item.get("ok") is True:
+                out.append(narration)
+                continue
+            fixed = clean(item.get("fixed"), NARRATION_MAX + 1, required=True)
+            if len(fixed) > NARRATION_MAX or len(fixed) > len(narration) + 40:
+                raise Unusable("a fixed narration grew")
+            out.append(fixed)
+        return out
+
+    return check
+
+
+def fact_checked(topic: str, script: dict) -> dict:
+    """An autopilot script about a real person: a second model (the providers in reverse order)
+    checks every claim, and a doubtful one is taken out or corrected before any scene is made."""
+    narrations = [s["narration"] for s in script["scenes"]]
+    prompt = prompts.script_fact_prompt(topic, narrations)
+    fixed, _ = ask(
+        "script_facts", prompt, {"narrations": narrations}, check_script_facts(narrations), reverse=True
+    )
+    changed = sum(a != b for a, b in zip(narrations, fixed, strict=True))
+    if changed:
+        log.info("the fact check changed a script", extra={"scenes": changed})
+    scenes = [{**s, "narration": n} for s, n in zip(script["scenes"], fixed, strict=True)]
+    return {**script, "scenes": scenes}
+
+
 def check_annotations(narrations: list[str]) -> Callable[[dict], dict]:
     """For a pasted script: the model only describes the scenes; the words stay the creator's."""
 
@@ -292,10 +332,14 @@ class Script:
             i["character"],
             i.get("instructions", ""),
             i.get("rules"),
+            i.get("narrator", ""),
         )
-        return ask(
+        script, provider = ask(
             "script", prompt, {"topic": i["topic"], "instructions": i.get("instructions", "")}, check_script
         )
+        if i.get("factCheck"):
+            script = fact_checked(i["topic"], script)
+        return script, provider
 
     @staticmethod
     def apply(job: Job, script: dict) -> dict:

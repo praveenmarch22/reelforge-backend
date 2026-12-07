@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from .script_rules import MOODS, WORDS_PER_SECOND
 
-PROMPT_VERSION = "2026-11-24.1"
+PROMPT_VERSION = "2026-12-07.1"
 
 _SAFETY = (
     'Refuse (reply with the JSON {"refused": true}) if the request asks for hateful, sexual, '
@@ -68,11 +68,20 @@ def script_prompt(
     character: str,
     instructions: str = "",
     rules: list[str] | None = None,
+    narrator: str = "",
 ) -> str:
     words = int(target_seconds * WORDS_PER_SECOND)
     scenes = max(3, min(12, round(target_seconds / 6)))
     extra = f"\n{_quoted('EXTRA INSTRUCTIONS', instructions)}\n" if instructions else ""
     more_rules = "".join(f"- {rule}\n" for rule in rules or [])
+    if narrator:
+        # The autopilot channel's narrator (docs/AUTOPILOT_IDENTITY.md, I-1).
+        extra += f"\n{_quoted('NARRATOR', narrator)}\n"
+        more_rules += (
+            "- The narration sounds like the NARRATOR described above: their way of speaking, their "
+            "catchphrase at most once, and their sign-off in the last scene. Facts and safety rules "
+            "still come first.\n"
+        )
     return f"""You write scripts for vertical Instagram Reels narrated by a voiceover. English only.
 
 {_quoted("TOPIC", topic)}
@@ -215,6 +224,22 @@ is ambiguous, has more than one right option, or none, give "sure": false.
 
 Reply with JSON only, one item per question in the same order:
 {{"answers": [{{"answer": 0, "sure": true}}]}}"""
+
+
+def script_fact_prompt(topic: str, narrations: list[str]) -> str:
+    listed = "\n".join(f"{n}. {text}" for n, text in enumerate(narrations, start=1))
+    return f"""You fact-check the narration of a short video about a real sports legend before it is
+published. Check every claim in each numbered scene: names, years, scores, numbers, records, "firsts",
+injuries and comparisons. "ok": true if every claim is correct and widely documented, or the sentence
+is plainly an opinion that states no fact. Otherwise "ok": false and "fixed": the same narration with
+the wrong, doubtful or undocumented claim taken out. Never replace it with a number, date or detail of
+your own: only remove. Keep the voice and wording, keep it shorter, and keep it a full sentence.
+
+{_quoted("TOPIC", topic)}
+{_quoted("SCENES", listed)}
+
+Reply with JSON only, one item per scene in the same order:
+{{"scenes": [{{"ok": true}}, {{"ok": false, "fixed": "..."}}]}}"""
 
 
 def quiz_fact_prompt(questions: list[dict]) -> str:

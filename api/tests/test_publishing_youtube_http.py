@@ -245,19 +245,22 @@ def test_the_authorize_url_asks_google_for_offline_upload_access(real_app, googl
         f"{url.scheme}://{url.netloc}{url.path}" == AUTH_URL == "https://accounts.google.com/o/oauth2/v2/auth"
     )
     params = parse_qs(url.query)
-    assert {k: v for k, v in params.items() if k != "state"} == {
-        "client_id": [CLIENT_ID],
-        "redirect_uri": [REDIRECT],
-        "response_type": ["code"],
-        "scope": [
-            "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly "
-            "https://www.googleapis.com/auth/youtube "  # playlists (docs/AUTOPILOT_QUIZ.md)
-            "https://www.googleapis.com/auth/yt-analytics.readonly"  # watch numbers (AUTOPILOT_IDENTITY I-7)
-        ],
-        "access_type": ["offline"],
-        "prompt": ["consent"],
-        "include_granted_scopes": ["true"],
-    }
+    assert (
+        {k: v for k, v in params.items() if k != "state"}
+        == {
+            "client_id": [CLIENT_ID],
+            "redirect_uri": [REDIRECT],
+            "response_type": ["code"],
+            "scope": [
+                "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly "
+                "https://www.googleapis.com/auth/youtube "  # playlists (docs/AUTOPILOT_QUIZ.md)
+                "https://www.googleapis.com/auth/yt-analytics.readonly"  # watch numbers (AUTOPILOT_IDENTITY I-7)
+            ],
+            "access_type": ["offline"],
+            "prompt": ["consent"],
+            "include_granted_scopes": ["true"],
+        }
+    )
     assert len(params["state"][0]) >= 32
     assert google.calls == []  # nothing is sent to Google before the creator signs in
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from .script_rules import MOODS, WORDS_PER_SECOND
 
-PROMPT_VERSION = "2026-12-07.1"
+PROMPT_VERSION = "2026-12-07.2"
 
 _SAFETY = (
     'Refuse (reply with the JSON {"refused": true}) if the request asks for hateful, sexual, '
@@ -168,7 +168,7 @@ anything disputed.
 
 Reply with JSON only, exactly this shape ("category" is one of: {", ".join(mix)}):
 {{"topics": [{{"category": "...", "subject": "the legend's name, max 60 characters",
-  "angle": "the story in one line, max 140 characters"}}]}}"""
+  "angle": "the story in one line with the year it happened, max 140 characters"}}]}}"""
 
 
 def hooks_prompt(topic: str, tone: str, first_scene: str) -> str:

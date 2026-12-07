@@ -27,6 +27,18 @@ export type TimelineScene = {
   ready?: boolean;
   /** A quiz Reel's card for this scene (docs/AUTOPILOT_QUIZ.md); absent on ordinary scenes. */
   quiz?: QuizPart;
+  /** A legends autopilot Reel's name card (scene 1) or end card (last scene); docs/AUTOPILOT_IDENTITY.md, I-4. */
+  signature?: SignaturePart;
+};
+
+export type SignaturePart = {
+  kind: 'name' | 'end';
+  /** The legend (name card only). */
+  name?: string;
+  /** The year written in the topic, or empty (name card only). */
+  year?: string;
+  /** The YouTube channel's name, or empty when none was connected. */
+  channel: string;
 };
 
 export type QuizPart = {

@@ -110,4 +110,4 @@ The timeline is the contract between the pipeline and the renderer. It is writte
 }
 ```
 
-Word times are in seconds from the start of their scene. Asset `src` values are paths inside `renderer/public`, or full `https://` URLs (which the product will use with S3).
+Word times are in seconds from the start of their scene. A scene may also carry `ready` (its voice and visual are made), `quiz` (a quiz Reel's card for that scene, docs/AUTOPILOT_QUIZ.md) and `signature` (a legends autopilot Reel's name card `{kind: "name", name, year, channel}` in scene 1 and end card `{kind: "end", channel}` in the last scene, docs/AUTOPILOT_IDENTITY.md I-4). Asset `src` values are paths inside `renderer/public`, or full `https://` URLs (which the product will use with S3).

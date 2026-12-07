@@ -359,6 +359,8 @@ def duplicate_project(project_id: str):
         },  # fmt: skip
         status="draft",
     )
+    # A copy is the creator's own Reel: it may be rewritten about someone else (QAS-004).
+    copy.settings = {k: v for k, v in (copy.settings or {}).items() if k != "signature"}
     db.session.add(copy)
     db.session.flush()
     for scene in source.scenes:

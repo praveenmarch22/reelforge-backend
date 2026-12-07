@@ -10,6 +10,7 @@ with `links=True` they are presigned links the browser can play (API B12).
 from __future__ import annotations
 
 import math
+import re
 
 from .generation import voice_input_hash
 from .models import Asset, MusicTrack, Project
@@ -51,6 +52,25 @@ def scene_length(scene) -> float:
     )
 
 
+def signatures(settings: dict, narrations: list[str]) -> list[dict | None]:
+    """A legends autopilot Reel's name card (scene 1) and end card (the last scene), I-4. The
+    year is shown only while the script, after the fact check and any edit, says it too."""
+    count = len(narrations)
+    saved = settings.get("signature")
+    if not isinstance(saved, dict) or count == 0:
+        return [None] * count
+    text = {k: str(saved.get(k) or "").strip() for k in ("name", "year", "channel")}
+    if not text["name"]:
+        return [None] * count
+    if text["year"] and not re.search(rf"\b{re.escape(text['year'])}\b", " ".join(narrations)):
+        text["year"] = ""
+    out: list[dict | None] = [None] * count
+    out[0] = {"kind": "name", **text}
+    if count > 1:
+        out[-1] = {"kind": "end", "channel": text["channel"]}
+    return out
+
+
 def build(
     project: Project, music_track: MusicTrack | None, music_asset: Asset | None, *, links: bool
 ) -> dict:
@@ -59,6 +79,7 @@ def build(
     ordered = sorted(project.scenes, key=lambda s: s.position)
     # A quiz Reel: each scene's part of the quiz card; a question waits for its countdown.
     quiz = layout_for(project, [str(s.id) for s in ordered])
+    signed = [None] * len(ordered) if quiz else signatures(settings, [s.narration or "" for s in ordered])
     for index, scene in enumerate(ordered):
         part = quiz[index] if quiz else None
         hold = part.get("countdownSeconds", 0) if part else 0
@@ -90,6 +111,7 @@ def build(
                 "words": scene.words if voice is not None else [],
                 "ready": scene.voice_status == "ready" and scene.visual_status == "ready",
                 **({"quiz": part} if part else {}),
+                **({"signature": signed[index]} if signed[index] else {}),
             }
         )
         frame += frames

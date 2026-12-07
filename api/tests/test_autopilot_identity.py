@@ -6,6 +6,8 @@ Driven with the offline mocks, as in `test_autopilot_full.py`.
 
 from __future__ import annotations
 
+import pytest
+
 from reelforge_api import autopilot, prompts
 from reelforge_api.providers.llm import MockLLM
 
@@ -14,6 +16,7 @@ from .support import assert_invalid
 from .test_autopilot_full import (
     TOPIC,
     add,
+    connect,
     finish,
     fresh,  # noqa: F401 - autouse fixture
     run_now,
@@ -353,3 +356,360 @@ def test_the_checker_answer_must_fit_the_script():
         except (Unusable, KeyError, TypeError, AttributeError):
             continue
         raise AssertionError(f"accepted {bad}")
+
+
+# ---------------------------------------------------------------- I-4: the visual signature
+
+
+def signed_timeline(app, me, database, topic: dict, channel: str | None) -> dict:
+    """A legends run with the scenes written, and its timeline (B12)."""
+    if channel is not None:
+        connect(me.browser)
+        database.run("UPDATE youtube_accounts SET channel_title = :t WHERE user_id = :u", t=channel, u=me.id)
+    add(me.browser, topic)
+    run = run_now(me.browser)
+    run_jobs(app)
+    return me.browser.get(f"/projects/{run['projectId']}/timeline").get_json()["timeline"]
+
+
+def test_a_legends_reel_gets_a_name_card_and_an_end_card(app, database):
+    me = creator(app)
+    topic = {**TOPIC, "angle": "Three World Cups, the last one in Mexico in 1970"}
+    scenes = signed_timeline(app, me, database, topic, "My Channel")["scenes"]
+    assert len(scenes) > 1
+    assert scenes[0]["signature"] == {"kind": "name", "name": "Pelé", "year": "1970", "channel": "My Channel"}
+    assert scenes[-1]["signature"] == {"kind": "end", "channel": "My Channel"}
+    assert all("signature" not in s for s in scenes[1:-1])
+
+
+def test_without_a_channel_or_a_year_the_cards_show_what_they_have(app, database):
+    me = creator(app)
+    scenes = signed_timeline(app, me, database, TOPIC, None)["scenes"]  # "by the age of 29": no year
+    assert scenes[0]["signature"] == {"kind": "name", "name": "Pelé", "year": "", "channel": ""}
+    assert scenes[-1]["signature"] == {"kind": "end", "channel": ""}
+
+
+def test_the_signature_is_saved_when_the_run_starts(app, database):
+    me = creator(app)
+    first = signed_timeline(app, me, database, TOPIC, "Old Name")
+    database.run("UPDATE youtube_accounts SET channel_title = 'New Name' WHERE user_id = :u", u=me.id)
+    again = me.browser.get(f"/projects/{first['projectId']}/timeline").get_json()["timeline"]
+    assert again["scenes"][-1]["signature"]["channel"] == "Old Name"
+
+
+def test_a_reel_made_by_hand_and_a_quiz_have_no_signature(app, database):
+    me = creator(app)
+    project, _ = start_project(me.browser)
+    run_jobs(app)
+    scenes = me.browser.get(f"/projects/{project['id']}/timeline").get_json()["timeline"]["scenes"]
+    assert scenes and all("signature" not in s for s in scenes)
+    quizzer = quiz_creator(app)
+    quiz = waiting_quiz(app, quizzer)
+    scenes = quizzer.browser.get(f"/projects/{quiz['projectId']}/timeline").get_json()["timeline"]["scenes"]
+    assert scenes and all("quiz" in s and "signature" not in s for s in scenes)
+
+
+def test_the_year_is_the_only_one_in_the_angle():
+    assert autopilot.signature_year("91 goals in one calendar year, 2012") == "2012"
+    assert autopilot.signature_year("Two headers in the 1998 World Cup final, 1998 again") == "1998"
+    assert autopilot.signature_year("From 2004 to 2012 at Barcelona") == ""  # two years: none
+    assert autopilot.signature_year("91 goals in a year") == ""
+    assert autopilot.signature_year("Scored 1500 goals, then 3000") == ""  # not years
+    assert autopilot.signature_year("The 1850 rules and 2099 plans") == ""
+    assert autopilot.signature_year("Back in 1849") == ""
+
+
+def test_timeline_signatures_need_a_name_and_handle_one_scene():
+    from reelforge_api.timeline import signatures
+
+    saved = {"signature": {"name": "Pelé", "year": "1970", "channel": "C"}}
+    said = ["In 1970 he won it again"]
+    assert signatures(saved, said) == [{"kind": "name", "name": "Pelé", "year": "1970", "channel": "C"}]
+    assert signatures(saved, ["No year said"])[0]["year"] == ""  # the script must say it too
+    assert signatures(saved, []) == []
+    assert signatures({"signature": {"name": ""}}, ["a", "b", "c"]) == [None, None, None]
+    assert signatures({"signature": "junk"}, ["a", "b"]) == [None, None]
+    assert signatures({}, ["a", "b"]) == [None, None]
+
+
+def test_the_channel_name_on_the_card_is_kept_short(app, database):
+    me = creator(app)
+    scenes = signed_timeline(app, me, database, TOPIC, "x" * 90)["scenes"]
+    assert scenes[0]["signature"]["channel"] == "x" * (autopilot.CHANNEL_MAX - 1) + "…"
+
+
+def test_topic_suggestions_ask_for_the_year():
+    assert "with the year it happened" in prompts.autopilot_topics_prompt({"football": 3}, [])
+
+
+# ---------------------------------------------------------------- I-4: added by the Tester
+# Edge cases of the visual signature (docs/AUTOPILOT_IDENTITY.md, "How I-4 works"): editing a
+# signed Reel, copying it (B7), the channel changing after the run started, odd angles and names.
+
+
+def sig_run(app, me, database, topic: dict = TOPIC, channel: str | None = "Legends Daily"):
+    """A legends run with its scenes written; returns (project id, timeline scenes)."""
+    built = signed_timeline(app, me, database, topic, channel)
+    return built["projectId"], built["scenes"]
+
+
+def sig_scenes(me, project_id: str) -> list[dict]:
+    res = me.browser.get(f"/projects/{project_id}/timeline")
+    assert res.status_code == 200, res.get_data(as_text=True)
+    return res.get_json()["timeline"]["scenes"]
+
+
+def sig_kinds(scenes: list[dict]) -> list[str | None]:
+    return [(s.get("signature") or {}).get("kind") for s in scenes]
+
+
+def sig_expected(count: int) -> list[str | None]:
+    return ["name"] + [None] * (count - 2) + ["end"] if count > 1 else ["name"]
+
+
+def test_tester_reordering_moves_the_cards_to_the_new_first_and_last_scenes(app, database):
+    me = creator(app)
+    project_id, before = sig_run(app, me, database)
+    assert len(before) >= 3
+    ids = [s["id"] for s in before]
+    new_order = [ids[-1], *ids[1:-1], ids[0]]  # first and last swapped
+    res = me.browser.post(f"/projects/{project_id}/scenes/reorder", {"sceneIds": new_order})
+    assert res.status_code == 200, res.get_data(as_text=True)
+    after = sig_scenes(me, project_id)
+    assert [s["id"] for s in after] == new_order
+    assert sig_kinds(after) == sig_expected(len(after))
+    assert after[0]["signature"] == {"kind": "name", "name": "Pelé", "year": "", "channel": "Legends Daily"}
+    assert after[-1]["signature"] == {"kind": "end", "channel": "Legends Daily"}
+
+
+def test_tester_deleting_scenes_moves_the_end_card_and_one_scene_keeps_only_the_name_card(app, database):
+    me = creator(app)
+    project_id, scenes = sig_run(app, me, database)
+    while len(scenes) > 1:
+        res = me.browser.delete(f"/scenes/{scenes[-1]['id']}")
+        assert res.status_code == 204, res.get_data(as_text=True)
+        scenes = sig_scenes(me, project_id)
+        assert sig_kinds(scenes) == sig_expected(len(scenes))
+    # A one-scene Reel: the name card only, never an end card on the same scene.
+    assert scenes[0]["signature"]["kind"] == "name"
+
+
+def test_tester_deleting_the_first_scene_gives_the_name_card_to_the_next_one(app, database):
+    me = creator(app)
+    project_id, scenes = sig_run(app, me, database)
+    second = scenes[1]["id"]
+    assert me.browser.delete(f"/scenes/{scenes[0]['id']}").status_code == 204
+    after = sig_scenes(me, project_id)
+    assert after[0]["id"] == second
+    assert sig_kinds(after) == sig_expected(len(after))
+
+
+def test_tester_adding_or_duplicating_a_last_scene_hands_it_the_end_card(app, database):
+    me = creator(app)
+    project_id, _ = sig_run(app, me, database)
+    res = me.browser.post(f"/projects/{project_id}/scenes", {"narration": "See you at the next legend."})
+    assert res.status_code == 201, res.get_data(as_text=True)
+    added = res.get_json()["scene"]["id"]
+    after = sig_scenes(me, project_id)
+    assert after[-1]["id"] == added
+    assert sig_kinds(after) == sig_expected(len(after))
+    res = me.browser.post(f"/scenes/{added}/duplicate")
+    assert res.status_code == 201, res.get_data(as_text=True)
+    copy = res.get_json()["scene"]["id"]
+    after = sig_scenes(me, project_id)
+    assert after[-1]["id"] == copy
+    assert sig_kinds(after) == sig_expected(len(after))
+    # A scene added at the start takes the name card.
+    res = me.browser.post(f"/projects/{project_id}/scenes", {"narration": "Before it all.", "position": 1})
+    assert res.status_code == 201, res.get_data(as_text=True)
+    after = sig_scenes(me, project_id)
+    assert after[0]["id"] == res.get_json()["scene"]["id"]
+    assert sig_kinds(after) == sig_expected(len(after))
+
+
+def test_tester_a_copy_b7_has_no_signature_and_the_original_keeps_its_cards(app, database):
+    me = creator(app)
+    project_id, scenes = sig_run(app, me, database, channel="Old Name")
+    res = me.browser.post(f"/projects/{project_id}/duplicate")
+    assert res.status_code == 201, res.get_data(as_text=True)
+    copy = res.get_json()["project"]
+    assert "signature" not in copy["settings"]
+    copied = sig_scenes(me, copy["id"])
+    assert len(copied) == len(scenes)
+    assert all("signature" not in s for s in copied)
+    assert sig_scenes(me, project_id) == scenes  # the original is untouched
+
+
+def test_tester_a_renamed_channel_does_not_change_a_signed_reel(app, database):
+    me = creator(app)
+    project_id, scenes = sig_run(app, me, database, channel="Old Name")
+    database.run("UPDATE youtube_accounts SET channel_title = 'New Name' WHERE user_id = :u", u=me.id)
+    after = sig_scenes(me, project_id)
+    assert after[0]["signature"]["channel"] == "Old Name"
+    assert after[-1]["signature"] == {"kind": "end", "channel": "Old Name"}
+
+
+def test_tester_disconnecting_youtube_after_the_run_started_keeps_the_channel_on_the_cards(app, database):
+    me = creator(app)
+    project_id, _ = sig_run(app, me, database, channel="Legends Daily")
+    res = me.browser.delete("/connections/youtube")
+    assert res.status_code in (200, 204), res.get_data(as_text=True)
+    assert sig_scenes(me, project_id)[-1]["signature"] == {"kind": "end", "channel": "Legends Daily"}
+
+
+def test_tester_a_run_started_after_disconnecting_has_no_channel(app, database):
+    me = creator(app)
+    connect(me.browser)
+    database.run("UPDATE youtube_accounts SET channel_title = 'Gone' WHERE user_id = :u", u=me.id)
+    assert me.browser.delete("/connections/youtube").status_code in (200, 204)
+    _, scenes = sig_run(app, me, database, channel=None)
+    assert scenes[0]["signature"]["channel"] == ""
+    assert scenes[-1]["signature"] == {"kind": "end", "channel": ""}
+
+
+def test_tester_the_creator_cannot_write_the_signature_and_other_settings_keep_it(app, database):
+    me = creator(app)
+    project_id, scenes = sig_run(app, me, database)
+    forged = {"settings": {"signature": {"name": "Someone else", "year": "1900", "channel": "X"}}}
+    assert_invalid(me.browser.patch(f"/projects/{project_id}", forged), "settings.signature")
+    res = me.browser.patch(
+        f"/projects/{project_id}", {"settings": {"captionStyle": "neon", "showCaptions": False}}
+    )
+    assert res.status_code == 200, res.get_data(as_text=True)
+    assert res.get_json()["project"]["settings"]["signature"]["name"] == "Pelé"
+    after = sig_scenes(me, project_id)
+    assert after[0]["signature"] == scenes[0]["signature"]
+    assert after[-1]["signature"] == scenes[-1]["signature"]
+
+
+def test_tester_a_new_script_b8_keeps_the_signature(app, database):
+    me = creator(app)
+    project_id, _ = sig_run(app, me, database)
+    res = me.browser.post(f"/projects/{project_id}/script/regenerate", {"instructions": "Shorter"})
+    assert res.status_code == 202, res.get_data(as_text=True)
+    run_jobs(app)
+    after = sig_scenes(me, project_id)
+    assert sig_kinds(after) == sig_expected(len(after))
+    assert after[0]["signature"]["name"] == "Pelé"
+
+
+def test_tester_the_render_snapshot_carries_the_cards(app, database):
+    me = creator(app)
+    project_id, _ = sig_run(app, me, database)
+    finish(app)
+    query = "SELECT timeline FROM renders WHERE project_id = :p"
+    rows = database.rows(query, p=project_id)
+    if not rows:  # not rendered by the autopilot (approve mode): render it by hand
+        res = me.browser.post(f"/projects/{project_id}/render")
+        assert res.status_code in (201, 202), res.get_data(as_text=True)
+        rows = database.rows(query, p=project_id)
+    scenes = rows[0]["timeline"]["scenes"]
+    assert sig_kinds(scenes) == sig_expected(len(scenes))
+    assert scenes[0]["signature"]["name"] == "Pelé"
+
+
+ODD_ANGLES = [
+    ("Euro 2004, Greece's miracle", "2004"),
+    ("(1966) the only World Cup", "1966"),
+    ("World Cup 2010.", "2010"),
+    ("Ruled the 1970's", "1970"),
+    ("Ruled the 1970s", ""),  # a decade is not a year
+    ("The 1998-99 treble with United", ""),  # seasons are skipped
+    ("The 1998–99 treble with United", ""),
+    ("The 2012/13 season at Bayern", ""),
+    ("The 1999/2000 season", ""),  # a season written with two full years
+    ("The 2010-2011 season", ""),
+    ("The 2010–2011 season", ""),
+    ("1958-1970: three World Cups", ""),  # a range: two different years
+    ("A 2000-goal career", ""),  # a count, hyphenated
+    ("2000 Test runs in a year", ""),  # counts and distances are skipped
+    ("Ran 1900 metres in one match", ""),
+    ("A 2,000-goal career", ""),
+    ("Scored his 1000th goal", ""),
+    ("The year 2100 is too late", ""),
+    ("The year ١٩٧٠ in Arabic-Indic digits", ""),
+    ("The year １９７０ in full-width digits", ""),
+    ("", ""),
+]
+
+
+@pytest.mark.parametrize(("angle", "year"), ODD_ANGLES, ids=[a or "empty" for a, _ in ODD_ANGLES])
+def test_tester_odd_years_in_the_angle(angle, year):
+    assert autopilot.signature_year(angle) == year
+
+
+def test_tester_a_long_legend_name_is_kept_whole_and_trimmed(app, database):
+    me = creator(app)
+    long_name = "Edson Arantes do Nascimento, the King of Football, Santos and Brazil legend"
+    topic = {**TOPIC, "subject": f"  {long_name}  ", "angle": "Mexico 1970"}
+    _, scenes = sig_run(app, me, database, topic)
+    assert scenes[0]["signature"]["name"] == long_name
+    assert scenes[0]["signature"]["year"] == "1970"
+
+
+def test_tester_channel_names_with_special_characters_or_only_spaces(app, database):
+    me = creator(app)
+    odd = "Tom & Jerry’s <Legends> “Fútbol” ⚽"
+    _, scenes = sig_run(app, me, database, channel=odd)
+    assert scenes[0]["signature"]["channel"] == odd  # kept as text; the renderer escapes it
+    assert scenes[-1]["signature"]["channel"] == odd
+    spaces = creator(app)
+    _, scenes = sig_run(app, spaces, database, {**TOPIC, "subject": "Zico"}, channel="     ")
+    assert scenes[0]["signature"]["channel"] == ""
+    assert scenes[-1]["signature"] == {"kind": "end", "channel": ""}
+
+
+def test_tester_signatures_ignore_odd_saved_values_and_need_the_year_in_the_script():
+    from reelforge_api.timeline import signatures
+
+    said = ["Pelé in 1970.", "The end."]
+    # A saved signature with a number or a null still gives text; a missing channel is "".
+    saved = {"signature": {"name": " Pelé ", "year": 1970, "channel": None}}
+    assert signatures(saved, said) == [
+        {"kind": "name", "name": "Pelé", "year": "1970", "channel": ""},
+        {"kind": "end", "channel": ""},
+    ]
+    assert signatures({"signature": None}, said) == [None, None]
+    assert signatures({"signature": {"year": "1970", "channel": "C"}}, said) == [None, None]
+    assert signatures({"signature": {"name": "   ", "channel": "C"}}, said) == [None, None]
+    # The year only while the script says it as a year of its own.
+    sig = {"signature": {"name": "Pelé", "year": "1970", "channel": "C"}}
+    assert signatures(sig, ["In the 1970s.", "Bye."])[0]["year"] == ""
+    assert signatures(sig, ["No year.", "Bye."])[0]["year"] == ""
+    assert signatures(sig, ["No year.", "Mexico, 1970!"])[0]["year"] == "1970"  # any scene
+    assert signatures(sig, []) == []
+
+
+def test_tester_the_year_follows_edits_to_the_narration(app, database):
+    me = creator(app)
+    topic = {**TOPIC, "angle": "Three World Cups, the last one in Mexico in 1970"}
+    project_id, scenes = sig_run(app, me, database, topic)
+    assert scenes[0]["signature"]["year"] == "1970"
+    # Take the year out of every scene's narration: the card drops it.
+    for scene in scenes:
+        res = me.browser.patch(
+            f"/scenes/{scene['id']}", {"narration": f"Scene {scene['id'][:4]} with no date."}
+        )
+        assert res.status_code == 200, res.get_data(as_text=True)
+    after = sig_scenes(me, project_id)
+    assert after[0]["signature"]["year"] == ""
+    assert after[0]["signature"]["name"] == "Pelé"
+    # Say it again in the last scene: the card shows it again.
+    res = me.browser.patch(f"/scenes/{after[-1]['id']}", {"narration": "That was Mexico, 1970."})
+    assert res.status_code == 200, res.get_data(as_text=True)
+    assert sig_scenes(me, project_id)[0]["signature"]["year"] == "1970"
+
+
+CHANNELS = [
+    ("The Greatest Football Legends Of All Time", "The Greatest Football Legends Of All…"),
+    ("x" * 90, "x" * (autopilot.CHANNEL_MAX - 1) + "…"),  # no space to cut at
+    ("  Legends   	Daily  ", "Legends Daily"),
+    ("     ", ""),
+    ("A" * autopilot.CHANNEL_MAX, "A" * autopilot.CHANNEL_MAX),  # exactly the limit: whole
+]
+
+
+def test_tester_channel_names_are_cut_at_a_word():
+    for title, shown in CHANNELS:
+        assert autopilot.short_channel(title) == shown, title
+        assert len(autopilot.short_channel(title)) <= autopilot.CHANNEL_MAX

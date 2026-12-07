@@ -33,6 +33,14 @@ log = logging.getLogger(__name__)
 
 CATEGORIES = ("football", "f1", "cricket")
 CATEGORY_NAMES = {"football": "football", "f1": "Formula 1", "cricket": "cricket"}
+# A year: not part of a season ("2005-06"), a count or a distance ("2000 Test runs", "1900 metres").
+YEAR = re.compile(
+    r"(?<![\d.,/\u2013-])\b(18[5-9]\d|19\d\d|20\d\d)\b(?![-\u2013/]\d)"
+    r"(?![\s-]+(?:test\b|odi\b|t20\b|runs?\b|goals?\b|wickets?\b|points?\b|metres?\b|meters?\b|"
+    r"m\b|km\b|yards?\b|laps?\b|miles?\b|games?\b|matches\b|caps?\b|minutes?\b|days?\b))",
+    re.IGNORECASE,
+)
+CHANNEL_MAX = 40
 # Each sport's share of the Reels, adding up to 100 (the product owner's choice, 2026-12-02).
 DEFAULT_MIX = {"football": 75, "cricket": 15, "f1": 10}
 DEFAULT_HOURS = [17]  # UTC: US midday, European evening
@@ -146,6 +154,34 @@ def image_prompt_for(project_id, scene_prompt: str) -> tuple[str, str]:
         if len(name) > 2:
             cleaned = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "the athlete", cleaned, flags=re.IGNORECASE)
     return cleaned, IMAGE_RULE
+
+
+def signature_year(angle: str) -> str:
+    """The only year written in the angle, or "" when it has none or several (I-4). The card
+    shows it only while the fact-checked script says it too (`timeline.signatures`)."""
+    years = set(YEAR.findall(angle or ""))
+    return years.pop() if len(years) == 1 else ""
+
+
+def short_channel(title: str) -> str:
+    """The channel's name for the cards: cut at a word, with an ellipsis, past CHANNEL_MAX."""
+    title = " ".join((title or "").split())
+    if len(title) <= CHANNEL_MAX:
+        return title
+    cut = title[: CHANNEL_MAX - 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" -·,") + "…"
+
+
+def signature_for(user: User, topic: AutopilotTopic) -> dict:
+    """What a legends Reel's name card and end card say (docs/AUTOPILOT_IDENTITY.md, I-4)."""
+    account = user.youtube_account
+    return {
+        "name": topic.subject,
+        "year": signature_year(topic.angle),
+        "channel": short_channel(account.channel_title if account is not None else ""),
+    }
 
 
 def settings_for(user_id, kind: str = "legends", *, lock: bool = False) -> AutopilotSettings:
@@ -306,7 +342,11 @@ def start_next(
             style="cinematic",
             character="",
             voice_id=user.default_voice_id,
-            settings={**DEFAULT_SETTINGS, "captionStyle": user.default_caption_style},
+            settings={
+                **DEFAULT_SETTINGS,
+                "captionStyle": user.default_caption_style,
+                "signature": signature_for(user, topic),
+            },
             status="scripting",
         )
         db.session.add(project)

@@ -34,6 +34,8 @@ Two scheduled tasks drive it, using only what exists already (projects, jobs, re
 - **`autopilot.start`** (hourly): for each creator with autopilot on, finds the latest of today's times that has come (the **slot**). If that slot hasn't been handled, it takes the next queued topic and creates its project, then refills the queue if it is low.
 - **`autopilot.advance`** (every 2 minutes): moves each running topic one step, by looking at its project's status: `draft` → Generate; `ready` → Render; `rendered` → write the post text, then publish or wait. A failed step marks the topic `failed` with the reason; nothing is retried automatically, except a render that fails on one stock clip (AP-13).
 
+A legends Reel carries the channel's visual signature (AUTOPILOT_IDENTITY.md, I-4): a name card in its first scene and an end card in its last, saved in `project.settings.signature` when the run starts.
+
 **Which topic is next.** The sport whose share of the creator's last 20 runs is furthest below its share in the mix, among the sports that have a queued topic; within the sport, queue order. Ties go to the larger share. If no sport in the mix has a queued topic, a scheduled slot is skipped (a sport at 0 is never made by the schedule); **Make the next one now** takes the first queued topic of any sport. This keeps the mix over time without fixed days, to within about 5 points (the window is 20 runs, so shares below 5 rarely or never run): with 75/15/10 the order starts football, football, cricket, football, football, Formula 1, football.
 
 Each step runs as the creator, through the same functions the screens call, so every rule (credits, locks, limits) applies unchanged.

@@ -11,6 +11,7 @@ import {
 } from 'remotion';
 import {Captions} from './Captions';
 import {QuizCard} from './QuizCard';
+import {endCardFrom, Signature} from './Signature';
 import type {CaptionStyle, Motion, TimelineScene} from './types';
 import {MOOD_GRADIENTS, resolveSrc} from './util';
 
@@ -94,9 +95,9 @@ const Visual: React.FC<{scene: TimelineScene; fps: number; onMediaError?: MediaE
   );
 };
 
-const OnScreenText: React.FC<{text: string; fps: number}> = ({text, fps}) => {
+const OnScreenText: React.FC<{text: string; fps: number; until?: number}> = ({text, fps, until}) => {
   const frame = useCurrentFrame();
-  if (!text) return null;
+  if (!text || (until !== undefined && frame >= until)) return null;
   const enter = spring({frame, fps, config: {damping: 14, stiffness: 160}});
   return (
     <AbsoluteFill style={{justifyContent: 'flex-start', alignItems: 'center', paddingTop: 260}}>
@@ -136,8 +137,15 @@ export const SceneView: React.FC<{
     {scene.quiz ? (
       <QuizCard part={scene.quiz} fps={fps} durationInFrames={scene.durationInFrames} />
     ) : (
-      <OnScreenText text={scene.onScreenText} fps={fps} />
+      <OnScreenText
+        text={scene.onScreenText}
+        fps={fps}
+        until={scene.signature?.kind === 'end' ? endCardFrom(fps, scene.durationInFrames) : undefined}
+      />
     )}
+    {scene.signature && !scene.quiz ? (
+      <Signature part={scene.signature} fps={fps} durationInFrames={scene.durationInFrames} />
+    ) : null}
     {showCaptions ? <Captions words={scene.words} fps={fps} styleName={captionStyle} /> : null}
     {scene.voice.src ? <Audio src={resolveSrc(scene.voice.src)} volume={voiceVolume} onError={onMediaError} /> : null}
   </AbsoluteFill>

@@ -21,10 +21,10 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
-from . import jobs, projects, publishing, reel, renders, visuals
+from . import jobs, projects, publishing, reel, renders, stats, visuals
 from .errors import ApiError
 from .extensions import db
-from .models import AutopilotSettings, AutopilotTopic, Job, Post, Project, Render, User
+from .models import AutopilotSettings, AutopilotTopic, Job, Post, PostStats, Project, Render, User
 from .schemas import _iso
 from .script_rules import DEFAULT_SETTINGS
 from .sessions import now
@@ -974,6 +974,7 @@ def topic_json(topic: AutopilotTopic) -> dict:
         "video": None,
         "url": None,
         "title": None,
+        "stats": None,
     }
     if topic.project_id and topic.status in ("awaiting_approval", "publishing", "published", "skipped"):
         project = db.session.get(Project, topic.project_id)
@@ -990,6 +991,7 @@ def topic_json(topic: AutopilotTopic) -> dict:
                     .limit(1)
                 ).scalar_one_or_none()
                 out["url"] = post.permalink if post else None
+                out["stats"] = stats.stats_json(db.session.get(PostStats, post.id)) if post else None
     return out
 
 
@@ -1003,6 +1005,7 @@ def settings_json(settings: AutopilotSettings, account=None) -> dict:
         if settings.playlist_id
         else None,
         "playlistAllowed": playlist_allowed(account),
+        "statsAllowed": stats.stats_allowed(account),
         "enabled": settings.enabled,
         "mode": settings.mode,
         "runHoursUtc": sorted(settings.run_hours_utc or DEFAULT_HOURS),

@@ -153,6 +153,10 @@ def callback(platform: str, args, signed_in: str | None) -> str:
         return error("failed")
     account = db.session.query(YoutubeAccount).filter_by(user_id=user.id).with_for_update().one_or_none()
     old_token = crypto.decrypt(account.refresh_token_enc) if account is not None else None
+    if account is not None and account.channel_id == channel.id:
+        # The same channel again (to grant a new permission): Google's revoke would withdraw
+        # the whole grant, the token just issued included (QAT Q-1). The old one is just dropped.
+        old_token = None
     if account is None:
         account = YoutubeAccount(user_id=user.id)
         db.session.add(account)
@@ -196,6 +200,9 @@ def disconnect(user: User, platform: str) -> None:
     if account is None:
         return
     token = crypto.decrypt(account.refresh_token_enc)
+    from .stats import forget
+
+    forget(account.id)  # the watch numbers read with this permission (I-7)
     db.session.delete(account)
     db.session.commit()
     _revoke(youtube(current_app.extensions["settings"]), token)

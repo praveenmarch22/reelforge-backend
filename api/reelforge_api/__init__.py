@@ -81,6 +81,11 @@ def create_app(settings: Settings | None = None) -> Flask:
                     "schedule": crontab(hour=3, minute=50),
                     "options": {"queue": "maintenance"},
                 },
+                "autopilot-stats": {
+                    "task": "autopilot.stats",
+                    "schedule": crontab(hour="*/6", minute=35),
+                    "options": {"queue": "maintenance"},
+                },
                 "check-connections": {
                     "task": "connections.check",
                     "schedule": crontab(hour=4, minute=20),

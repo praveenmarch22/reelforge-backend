@@ -299,7 +299,7 @@ def test_migration_0006_can_be_undone_and_reapplied(app, database):
             db.session.rollback()
             upgrade()
             db.session.rollback()
-    assert database.value("SELECT version_num FROM alembic_version") == "0006"
+    assert database.value("SELECT version_num FROM alembic_version") == "0007"
     found = column()
     assert found["is_nullable"] == "NO" and found["column_default"].startswith("''")
     assert database.value("SELECT count(*) FROM autopilot_settings WHERE narrator <> ''") == 0

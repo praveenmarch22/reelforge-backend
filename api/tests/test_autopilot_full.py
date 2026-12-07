@@ -43,11 +43,12 @@ SENNA = {"category": "f1", "subject": "Ayrton Senna", "angle": "The opening lap 
 SACHIN = {"category": "cricket", "subject": "Sachin Tendulkar", "angle": "A hundred international hundreds"}
 SETTINGS_FIELDS = {
     "enabled", "mode", "runHoursUtc", "mix", "autoRefill", "tone", "targetSeconds", "visibility",
-    "lastSlotAt", "playlistTitle", "playlist", "playlistAllowed", "narrator",
+    "lastSlotAt", "playlistTitle", "playlist", "playlistAllowed", "narrator", "statsAllowed",
 }  # fmt: skip
 SPORTS = ("football", "f1", "cricket")
 TOPIC_FIELDS = {
     "id", "category", "subject", "angle", "status", "projectId", "error", "runOn", "video", "url", "title",
+    "stats",
 }  # fmt: skip
 STATUSES = ("queued", "running", "awaiting_approval", "publishing", "published", "skipped", "failed")
 # Two UTC days running, at half past the default daily time.
@@ -386,6 +387,7 @@ def test_l1_the_defaults_and_the_shape(app):
         "playlistTitle": "Sports Legends",
         "playlist": None,
         "playlistAllowed": False,  # no channel connected yet
+        "statsAllowed": False,
         "narrator": "",
     }
     assert set(found["settings"]) == SETTINGS_FIELDS
@@ -393,7 +395,7 @@ def test_l1_the_defaults_and_the_shape(app):
     assert set(topic) == TOPIC_FIELDS
     assert topic == {
         **TOPIC, "id": topic["id"], "status": "queued", "projectId": None, "error": None, "runOn": None,
-        "video": None, "url": None, "title": None,
+        "video": None, "url": None, "title": None, "stats": None,
     }  # fmt: skip
 
 
@@ -536,6 +538,7 @@ def test_l2_saves_each_setting_and_leaves_the_others(app):
         "mix": {"football": 1, "f1": 0, "cricket": 99}, "autoRefill": False, "tone": TONES[-1],
         "targetSeconds": 90, "visibility": "public", "lastSlotAt": found["lastSlotAt"],
         "playlistTitle": "Sports Legends", "playlist": None, "playlistAllowed": False, "narrator": "",
+        "statsAllowed": False,
     }  # fmt: skip
     # Of the times chosen last, 00:00 had already passed that day: it is left for the next day.
     assert last_slot(me.browser) == DAY_BEFORE.replace(minute=0)
@@ -3236,7 +3239,7 @@ def test_migrations_0004_and_0003_can_be_undone_and_reapplied(app, database):
             upgrade()
             db.session.rollback()
     assert exists("autopilot_topics") and exists("autopilot_settings")
-    assert database.value("SELECT version_num FROM alembic_version") == "0006"
+    assert database.value("SELECT version_num FROM alembic_version") == "0007"
     assert new_job("autopilot_topics") == 1
     for known in (
         "ideas",
@@ -3400,7 +3403,7 @@ def test_migration_0004_converts_the_one_a_day_settings_and_can_be_undone(app, d
             db.session.rollback()
             upgrade()
             db.session.rollback()
-    assert database.value("SELECT version_num FROM alembic_version") == "0006"
+    assert database.value("SELECT version_num FROM alembic_version") == "0007"
 
     def settings_of(who) -> dict:
         found = state(who.browser)["settings"]

@@ -279,6 +279,26 @@ class Render(db.Model):
     thumbnail_asset: Mapped[Asset | None] = relationship(foreign_keys=[thumbnail_asset_id], lazy="selectin")
 
 
+class PostStats(db.Model):
+    """A published Short's watch numbers (docs/AUTOPILOT_IDENTITY.md, I-7). The Analytics
+    numbers stay null until YouTube has them (2 to 3 days)."""
+
+    __tablename__ = "post_stats"
+
+    post_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("posts.id", ondelete="CASCADE"), primary_key=True)
+    views: Mapped[int | None] = mapped_column(BigInteger)
+    likes: Mapped[int | None] = mapped_column(BigInteger)
+    comments: Mapped[int | None] = mapped_column(BigInteger)
+    analytics_views: Mapped[int | None] = mapped_column(BigInteger)
+    engaged_views: Mapped[int | None] = mapped_column(BigInteger)
+    average_view_seconds: Mapped[float | None] = mapped_column(Numeric(8, 2, asdecimal=False))
+    average_view_percentage: Mapped[float | None] = mapped_column(Numeric(7, 2, asdecimal=False))
+    shares: Mapped[int | None] = mapped_column(BigInteger)
+    subscribers_gained: Mapped[int | None] = mapped_column(BigInteger)
+    analytics_through: Mapped[date | None] = mapped_column(Date)
+    refreshed_at: Mapped[datetime] = _now()
+
+
 class Post(db.Model):
     """One attempt to publish a render to a platform (milestone B6)."""
 

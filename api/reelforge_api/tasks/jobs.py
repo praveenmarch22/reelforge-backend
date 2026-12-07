@@ -1,6 +1,6 @@
 from celery import shared_task
 
-from .. import autopilot, cleanup, connections, credits, jobs
+from .. import autopilot, cleanup, connections, credits, jobs, stats
 
 
 @shared_task(
@@ -40,6 +40,12 @@ def autopilot_advance() -> int:
 def clean_replaced_files() -> int:
     """Daily: files replaced more than 7 days ago that nothing uses are deleted (B8, F-2)."""
     return cleanup.clean_replaced()
+
+
+@shared_task(name="autopilot.stats", ignore_result=True)
+def autopilot_stats() -> int:
+    """Every 6 hours: the watch numbers of the autopilot Shorts of the last 28 days (I-7)."""
+    return stats.refresh_all()
 
 
 @shared_task(name="connections.check", ignore_result=True)

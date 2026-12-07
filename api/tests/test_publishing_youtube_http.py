@@ -251,7 +251,8 @@ def test_the_authorize_url_asks_google_for_offline_upload_access(real_app, googl
         "response_type": ["code"],
         "scope": [
             "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly "
-            "https://www.googleapis.com/auth/youtube"  # playlists (docs/AUTOPILOT_QUIZ.md)
+            "https://www.googleapis.com/auth/youtube "  # playlists (docs/AUTOPILOT_QUIZ.md)
+            "https://www.googleapis.com/auth/yt-analytics.readonly"  # watch numbers (AUTOPILOT_IDENTITY I-7)
         ],
         "access_type": ["offline"],
         "prompt": ["consent"],

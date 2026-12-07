@@ -766,7 +766,7 @@ def test_migration_0005_can_be_undone_and_reapplied_with_quiz_rows(app, database
             db.session.rollback()
             upgrade()
             db.session.rollback()
-    assert database.value("SELECT version_num FROM alembic_version") == "0006"
+    assert database.value("SELECT version_num FROM alembic_version") == "0007"
     # The quiz still being written gave its credit back (BUG-001); nothing else changed.
     assert balance(me.browser) == balance_before + QUIZ_COST
 

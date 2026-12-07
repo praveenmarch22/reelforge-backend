@@ -18,6 +18,7 @@ EXPECTED_TABLES = {
     "music_tracks",
     "jobs",
     "renders",
+    "post_stats",
     "posts",
     "provider_switches",
     "idempotency_keys",
@@ -38,7 +39,7 @@ def test_all_nineteen_tables_exist(session):
 
 
 def test_database_is_at_the_latest_migration(session):
-    assert session.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0006"
+    assert session.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0007"
 
 
 def new_user(session, email="a@example.com"):

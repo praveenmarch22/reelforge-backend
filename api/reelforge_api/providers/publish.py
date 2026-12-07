@@ -17,12 +17,28 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"  # noqa: S105 - an address, no
 REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 API = "https://www.googleapis.com/youtube/v3"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+ANALYTICS_URL = "https://youtubeanalytics.googleapis.com/v2/reports"
+ANALYTICS_SCOPE = "https://www.googleapis.com/auth/yt-analytics.readonly"
+# The Analytics numbers asked for each Short (docs/AUTOPILOT_IDENTITY.md, I-7).
+ANALYTICS_METRICS = (
+    "views",
+    "engagedViews",
+    "averageViewDuration",
+    "averageViewPercentage",
+    "shares",
+    "subscribersGained",
+)
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
     # Playlists for the autopilots (docs/AUTOPILOT_QUIZ.md); upload alone can't change them.
     "https://www.googleapis.com/auth/youtube",
+    # Watch numbers for the autopilot runs (docs/AUTOPILOT_IDENTITY.md, I-7).
+    ANALYTICS_SCOPE,
 ]
+# Google's answer when the token lacks a permission the call needs.
+# (QAT-003: not the general "forbidden", which is also a video of another channel.)
+NO_PERMISSION = ("insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
 CHUNK = 8 * 1024 * 1024  # a multiple of 256 KB, as resumable uploads require
 TIMEOUT = (10, 120)
 
@@ -59,7 +75,9 @@ def _error_reason(answer: requests.Response) -> str:
     error = body.get("error")
     if isinstance(error, dict):
         reasons = [e.get("reason", "") for e in error.get("errors", []) if isinstance(e, dict)]
-        return (reasons[0] if reasons else "") or str(error.get("status", ""))
+        # Google's newer format puts the reason in `details` (BUG-003 of I-7).
+        reasons += [d.get("reason", "") for d in error.get("details", []) if isinstance(d, dict)]
+        return next((r for r in reasons if r), "") or str(error.get("status", ""))
     return str(error or "")
 
 
@@ -247,6 +265,54 @@ class YouTube:
         items = answer.json().get("items") or []
         return items[0] if items else None
 
+    # -------------------------------------------------------------- watch numbers (I-7)
+
+    @_retrying
+    def video_statistics(self, access_token: str, video_ids: list[str]) -> dict[str, dict]:
+        """Views, likes and comments now, for up to 50 videos (Data API `videos.list`)."""
+        answer = requests.get(
+            f"{API}/videos",
+            params={"part": "statistics", "id": ",".join(video_ids)},  # QAT-005: no maxResults with id
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=TIMEOUT,
+        )
+        _raise_for(answer)
+        out = {}
+        for item in answer.json().get("items") or []:
+            s = item.get("statistics") or {}
+            out[item["id"]] = {k: _count(s.get(f"{k}Count")) for k in ("view", "like", "comment")}
+        return out
+
+    @_retrying
+    def video_analytics(
+        self, access_token: str, video_id: str, start: str, end: str
+    ) -> dict[str, float] | None:
+        """The Analytics numbers of one video between two days (YYYY-MM-DD), or None while
+        YouTube has none. A missing permission raises `no_permission`."""
+        answer = requests.get(
+            ANALYTICS_URL,
+            params={
+                "ids": "channel==MINE",
+                "startDate": start,
+                "endDate": end,
+                "metrics": ",".join(ANALYTICS_METRICS),
+                "filters": f"video=={video_id}",
+            },
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=TIMEOUT,
+        )
+        if answer.status_code == 403 and _error_reason(answer) in NO_PERMISSION:
+            raise PublishError("no_permission")
+        _raise_for(answer)
+        body = answer.json()
+        names = [h.get("name") for h in body.get("columnHeaders") or []]
+        rows = body.get("rows") or []
+        if not rows:
+            return None
+        found = {n: float(v) for n, v in zip(names, rows[0], strict=False) if n in ANALYTICS_METRICS}
+        # Before YouTube has processed any day the row may be all zeros (QAT Q-2): nothing yet.
+        return found if found.get("views") else None
+
     # -------------------------------------------------------------- playlists
 
     @_retrying
@@ -289,6 +355,13 @@ class YouTube:
         _raise_for(answer)
 
 
+def _count(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None  # hidden by the channel (likes) or switched off (comments)
+
+
 def _received(answer: requests.Response) -> int:
     # "Range: bytes=0-1048575" means bytes up to 1048575 arrived; no header means none.
     value = answer.headers.get("Range", "")
@@ -307,6 +380,15 @@ class MockYouTube:
     # Playlists: id -> [video ids]. `playlist_fail_with`: a PublishError code for the next call.
     playlists: dict[str, list[str]] = {}
     playlist_fail_with: str | None = None
+    # Watch numbers (I-7): video id -> numbers; a video not listed gets made-up ones.
+    # `stats_fail_with`: a PublishError code for every statistics call; `analytics_fail_with`
+    # likewise for Analytics; `no_analytics`: YouTube has no Analytics numbers yet.
+    statistics: dict[str, dict] = {}
+    analytics: dict[str, dict] = {}
+    stats_fail_with: str | None = None
+    analytics_fail_with: str | None = None
+    no_analytics = False
+    stats_calls: list[str] = []
 
     def __init__(self, settings):
         self.redirect_uri = settings.youtube_redirect_uri
@@ -360,6 +442,32 @@ class MockYouTube:
         }
 
 
+def _mock_video_statistics(self, access_token: str, video_ids: list[str]) -> dict[str, dict]:  # noqa: ARG001
+    MockYouTube.stats_calls.append(f"statistics:{len(video_ids)}")
+    if MockYouTube.stats_fail_with:
+        raise PublishError(MockYouTube.stats_fail_with)
+    return {v: MockYouTube.statistics.get(v, {"view": 1000, "like": 50, "comment": 5}) for v in video_ids}
+
+
+def _mock_video_analytics(self, access_token: str, video_id: str, start: str, end: str) -> dict | None:  # noqa: ARG001
+    MockYouTube.stats_calls.append(f"analytics:{video_id}")
+    if MockYouTube.analytics_fail_with:
+        raise PublishError(MockYouTube.analytics_fail_with)
+    if MockYouTube.no_analytics:
+        return None
+    return MockYouTube.analytics.get(
+        video_id,
+        {
+            "views": 900.0,
+            "engagedViews": 630.0,
+            "averageViewDuration": 21.0,
+            "averageViewPercentage": 70.5,
+            "shares": 3.0,
+            "subscribersGained": 2.0,
+        },
+    )
+
+
 def _mock_playlist_call() -> None:
     if MockYouTube.playlist_fail_with:
         code, MockYouTube.playlist_fail_with = MockYouTube.playlist_fail_with, None
@@ -388,6 +496,8 @@ def _mock_add_to_playlist(self, access_token: str, playlist_id: str, video_id: s
 MockYouTube.playlist_exists = _mock_playlist_exists
 MockYouTube.create_playlist = _mock_create_playlist
 MockYouTube.add_to_playlist = _mock_add_to_playlist
+MockYouTube.video_statistics = _mock_video_statistics
+MockYouTube.video_analytics = _mock_video_analytics
 
 
 def youtube(settings):

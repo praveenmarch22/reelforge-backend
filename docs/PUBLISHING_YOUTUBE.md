@@ -66,7 +66,7 @@ Decided with the product owner on 2026-11-26: publishing becomes platform-neutra
 
 | # | Endpoint | Notes |
 |---|---|---|
-| F1 | `GET /connections/:platform/connect?returnTo=` | Verified. `503 provider_unavailable` when the OAuth client isn't configured. `200 {"authorizeUrl"}`. Google's URL with `access_type=offline`, `prompt=consent`, scopes `youtube.upload` and `youtube.readonly`, and a signed one-use `state` (10 minutes) carrying the user and the sanitised `returnTo` (the same rules as before) |
+| F1 | `GET /connections/:platform/connect?returnTo=` | Verified. `503 provider_unavailable` when the OAuth client isn't configured. `200 {"authorizeUrl"}`. Google's URL with `access_type=offline`, `prompt=consent`, scopes `youtube.upload`, `youtube.readonly`, `youtube` (playlists, AUTOPILOT_QUIZ.md) and `yt-analytics.readonly` (watch numbers, AUTOPILOT_IDENTITY.md I-7), and a signed one-use `state` (10 minutes) carrying the user and the sanitised `returnTo` (the same rules as before) |
 | F2 | `GET /connections/:platform/callback` | Public (Google's redirect). Checks `state` and the signed-in user, exchanges the code, reads the channel, stores the encrypted tokens. Always `302` to `returnTo` with `connected=youtube` or `connection_error=youtube&reason=denied\|no_channel\|missing_permission\|failed`, at the web app's own address (`WEB_ORIGIN`). `missing_permission`: the creator unticked "Manage your YouTube videos"; nothing is stored. A second connect replaces the first and revokes its token. Two ReelForge users may connect the same channel |
 | F3 | `DELETE /connections/:platform` | User. `204`. Revokes the token at Google (best effort) and deletes it; posts are kept |
 | F4 | `POST /projects/:id/caption/generate` | Verified. `202 {"job"}`; `output` = `{"title", "caption", "hashtags"}`, also saved to the project (`postTitle`, `postCaption`, `hashtags`). 0 credits. Uses the language models |
@@ -115,7 +115,7 @@ Error codes for a failed post: `quota_exceeded`, `reconnect_required` (the conne
 
 ## Setup the product owner does once (Google Cloud console)
 
-1. Create a project "ReelForge" and enable **YouTube Data API v3**.
-2. OAuth consent screen: External, Testing. App name ReelForge; scopes `youtube.upload` and `youtube.readonly`; add your Google account as a test user.
+1. Create a project "ReelForge" and enable **YouTube Data API v3** and **YouTube Analytics API** (the watch numbers, AUTOPILOT_IDENTITY.md I-7).
+2. OAuth consent screen: External, Testing. App name ReelForge; scopes `youtube.upload`, `youtube.readonly`, `youtube` and `yt-analytics.readonly`; add your Google account as a test user.
 3. Credentials → OAuth client ID → Web application. Authorised redirect URI: `http://localhost:5173/api/v1/connections/youtube/callback` (the web app's address; it passes `/api` to the backend).
 4. Put the client id and secret in the backend's `.env` (never in chat if avoidable; never committed).

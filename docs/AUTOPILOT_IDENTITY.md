@@ -1,6 +1,6 @@
 # Autopilot identity: making the channel's Shorts feel made by a person
 
-Status: **D-2 and D-3 applied 2026-12-07; I-1 to I-3 built 2026-12-07 (migration 0006); I-4 built 2026-12-07; I-7 next**
+Status: **D-2 and D-3 applied 2026-12-07; I-1 to I-3 built 2026-12-07 (migration 0006); I-4 built 2026-12-07; I-7 built 2026-12-07 (migration 0007; the owner reconnects YouTube once)**
 
 ## Why
 
@@ -53,14 +53,41 @@ Each Short stays checked as now: real facts only, no real person shown (QAP-001)
 - The preview in the editor draws it too: it uses the same renderer files (`Signature.tsx` and `QuizCard.tsx` join the files the sync test compares).
 - **What it is for.** The cards make the Shorts recognisable to viewers as one channel. They are a template themselves, so they don't answer YouTube's "reused content" review on their own: the narrator, the owner's take and the owner's own topics (I-1, I-2) do that.
 
+## How I-7 works (the watch numbers)
+
+**What YouTube gives an app (checked 2026-12-07 in the YouTube Analytics API docs).** The "viewed vs swiped away" number in YouTube Studio is **not** in the API. What it does give, per video:
+- From the Data API (`videos.list`, `statistics`; the `youtube.readonly` permission the app already has): views, likes and comments, up to date.
+- From the Analytics API (`reports.query`, `filters=video==ID`; needs `yt-analytics.readonly`): `views`, `engagedViews` (views that went past the first frame or were started by a tap; what monetisation counts), `averageViewDuration` (seconds), `averageViewPercentage` (% of the Short watched, loops left out), `shares`, `subscribersGained`. These come 2 to 3 days late.
+
+So the runs list shows, for each published Short:
+- **Views, likes, comments** (now).
+- **Engaged**: engaged views as a share of the Analytics views. The closest the API has to "didn't swipe away straight away".
+- **Watched**: the average % of the Short watched, and the average seconds. The number that says whether the opening and the story hold people.
+- **Shares** and **subscribers gained**.
+- Until the Analytics numbers are in: "Watch numbers come 2 to 3 days after posting."
+
+**How the numbers are fetched.**
+- A scheduled task, `autopilot.stats`, every 6 hours (minute 35, away from the hourly start at :02): for every connected YouTube channel, each autopilot Short published to it in the last 28 days and not refreshed in the last 5 hours.
+- Views, likes and comments: one `videos.list` call per 50 Shorts.
+- Analytics: one `reports.query` call per Short, from the day it was published to today, both in Pacific Time, the time zone YouTube Analytics counts days in (QAT-001), only when the channel has granted `yt-analytics.readonly`. A refusal for a missing permission (`insufficientPermissions`) skips the Analytics numbers for the rest of that run and is logged. Any other error leaves the old numbers and is tried again next time. A row of zero views counts as "not in yet". A refused token marks the channel "reconnect" as uploads do.
+- Stored in a new table `post_stats` (migration 0007), one row per post: the numbers, the last day asked for (`analytics_through`; YouTube fills the last 2 to 3 days late) and when they were fetched.
+- **Keeping the numbers (YouTube's storage rules).** After 28 days a Short is fetched once a week instead of every 6 hours, so no kept number is more than 7 days old. Disconnecting YouTube deletes the numbers of that channel's Shorts; deleting the account deletes them with the posts.
+- **Reconnecting the same channel** no longer revokes the old token at Google: revoking withdraws the app's whole access to that Google account, the token just issued included (QAT question 1). The old token is simply replaced. Changing to another channel still revokes the old one.
+- Only autopilot runs (legends and quiz) are fetched. Reels posted by hand aren't, for now.
+
+**The permission.** `yt-analytics.readonly` is added to the permissions asked when connecting. A channel connected before has to be reconnected once (Settings, YouTube, Change channel, the same channel). Until then the Autopilot page says so above the runs, and the runs show views, likes and comments only. The autopilot settings answer gets `statsAllowed`.
+
+**API.** Each run in L1 (and the quiz's runs) gets `stats`: `null` until fetched, then `{views, likes, comments, engagedPercent, watchedPercent, watchedSeconds, shares, subscribersGained, through, refreshedAt}`. The Analytics fields are `null` until YouTube has them.
+
 ## For the owner to do by hand (no code)
 
-1. Hide or delete the two old videos that aren't about sports (the Wi-Fi and ocean videos).
-2. Write the channel's About section: what the channel is, who makes it, how (AI voice and
+1. For the watch numbers (I-7), once: in the Google Cloud project, enable the **YouTube Analytics API** and add `yt-analytics.readonly` on the OAuth consent screen; then, after the deploy, reconnect YouTube in ReelForge (Settings, YouTube, Change channel, the same channel).
+2. Hide or delete the two old videos that aren't about sports (the Wi-Fi and ocean videos).
+3. Write the channel's About section: what the channel is, who makes it, how (AI voice and
    stock footage, scripts and picks by the owner).
-3. Now and then, add a topic yourself, with your own angle (I-2).
-4. Turn on 2-step verification on the Google account and have an AdSense account ready.
-5. If the application is refused for reused content: appeal within 21 days with a short unlisted
+4. Now and then, add a topic yourself, with your own angle (I-2).
+5. Turn on 2-step verification on the Google account and have an AdSense account ready.
+6. If the application is refused for reused content: appeal within 21 days with a short unlisted
    video showing how the Shorts are made and what the owner adds.
 
 ## Decisions needed

@@ -54,6 +54,7 @@ def test_the_background_tasks_and_their_schedule_are_registered(app):
         "autopilot.start": "maintenance",
         "autopilot.advance": "maintenance",
         "files.clean_replaced": "maintenance",  # B8
+        "autopilot.stats": "maintenance",  # watch numbers (AUTOPILOT_IDENTITY.md, I-7)
     }
     assert set(scheduled) <= set(celery.tasks)
     # Language-model jobs run on their own queue (technical design 7).
